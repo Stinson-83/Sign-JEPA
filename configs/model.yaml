@@ -1,0 +1,27 @@
+# configs/model.yaml
+qformer:
+  init_checkpoint: "Salesforce/blip2-opt-2.7b"   # init weights from BLIP-2
+  num_queries: 32
+  hidden_dim: 768
+  num_layers: 12
+
+predictor:
+  hidden_dim: 1536
+  layers: 2
+  pool_source: "summary"      # or "all"
+  pool_type: "mean"           # or "attention"
+
+text_encoder:
+  model_name: "sentence-transformers/all-mpnet-base-v2"
+  output_dim: 768
+  frozen: true
+
+projection:                               # π for Stage 2
+  input_dim: 768                          # Q-Former output dim
+  output_dim: 768                         # mT5-base hidden dim (change if using LLaMA)
+
+lm:
+  model_name: "google/mt5-base"
+  frozen: true
+  use_lora: false                         # flip to true for LLaMA later
+  lora_rank: 16

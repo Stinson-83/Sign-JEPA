@@ -1,0 +1,18 @@
+# configs/data.yaml
+data:
+  root: "data"
+  embeddings_dir: "embeddings"          # under root, so data/embeddings/
+  train_csv: "train.csv"                # under root, so data/train.csv
+  val_csv: "val.csv"
+  test_csv: "test.csv"
+  
+  # CSV column names — match whatever your CSV actually uses
+  id_column: "embedding_id"
+  text_column: "transcript"
+  
+  embedding_dim: 1408                   # V-JEPA2.1 ViT-Giant output dim
+  max_seq_len: 80                       # truncate videos longer than this (clip-level)
+  
+  batch_size: 32
+  num_workers: 4
+  pin_memory: true
