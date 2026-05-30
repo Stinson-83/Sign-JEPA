@@ -12,7 +12,7 @@ predictor:
   pool_type: "mean"           # or "attention"
 
 text_encoder:
-  model_name: "sentence-transformers/all-mpnet-base-v2"
+  model_name: "google/mt5-base"
   output_dim: 768
   frozen: true
 

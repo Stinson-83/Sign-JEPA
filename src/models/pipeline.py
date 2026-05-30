@@ -265,3 +265,172 @@ class SignLanguageStage1Pipeline(nn.Module):
         if "vtc_loss_fn" in ckpt:
             self.vtc_loss_fn.load_state_dict(ckpt["vtc_loss_fn"])
         return ckpt.get("epoch", 0)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Stage 2 Pipeline
+# ══════════════════════════════════════════════════════════════════════════════
+
+from src.models.projection import ProjectionLayer   # noqa: E402 — after Stage-1 imports
+from src.data.tokenizer import LMTokenizer           # noqa: E402
+
+
+class SignLanguageStage2Pipeline(nn.Module):
+    """
+    Stage-2 pipeline: Q-Former → Projection → frozen/LoRA mT5 → English text.
+
+    Trainable:  Q-Former (continued from Stage 1), ProjectionLayer,
+                LoRA adapters in the LM when use_lora=True.
+    Frozen:     mT5 base weights, FrozenTextEncoder (JEPA aux only).
+
+    forward() returns (total_loss, log_dict) so the Stage-2 trainer is
+    symmetric with the Stage-1 trainer.
+    """
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+
+        lm_name = getattr(cfg.model, "lm_model_name", "google/mt5-base")
+        use_lora = getattr(cfg.model, "lm_use_lora", False)
+        lora_rank = getattr(cfg.model, "lm_lora_rank", 16)
+        self.jepa_aux_weight = getattr(cfg.stage2, "jepa_aux_weight", 0.0)
+
+        # Q-Former (trainable, weights loaded from Stage-1 checkpoint later)
+        self.qformer = SignLanguageVideoQFormer(cfg)
+
+        # Projection π (trainable, freshly initialised)
+        self.projection = ProjectionLayer.from_config(cfg)
+
+        # Language model
+        from transformers import MT5ForConditionalGeneration
+        self.lm = MT5ForConditionalGeneration.from_pretrained(lm_name)
+        self._lora_enabled = use_lora
+        if use_lora:
+            self.lm = self._apply_lora(self.lm, lora_rank)
+        else:
+            for p in self.lm.parameters():
+                p.requires_grad = False
+
+        # mT5 tokenizer for decoder targets
+        self.lm_tokenizer = LMTokenizer(model_name=lm_name)
+
+        # Optional JEPA auxiliary loss
+        if self.jepa_aux_weight > 0.0:
+            self.text_encoder = FrozenTextEncoder(cfg)
+            self.predictor = JEPAPredictor(cfg)
+            jepa_type = getattr(
+                getattr(cfg, "stage1", cfg).jepa
+                if hasattr(getattr(cfg, "stage1", cfg), "jepa") else cfg,
+                "loss_type",
+                "mse",
+            )
+            self.jepa_loss_fn = JEPALoss(loss_type=jepa_type)
+        else:
+            self.text_encoder = None
+            self.predictor = None
+            self.jepa_loss_fn = None
+
+    @staticmethod
+    def _apply_lora(lm, rank: int):
+        try:
+            from peft import get_peft_model, LoraConfig, TaskType
+        except ImportError:
+            raise ImportError("peft is required for LoRA: pip install peft")
+        lora_cfg = LoraConfig(
+            task_type=TaskType.SEQ_2_SEQ_LM,
+            r=rank,
+            lora_alpha=32,
+            target_modules=["q", "v"],
+            lora_dropout=0.1,
+            bias="none",
+        )
+        return get_peft_model(lm, lora_cfg)
+
+    def forward(self, batch: dict) -> tuple[torch.Tensor, dict]:
+        """
+        Args:
+            batch: from collate_fn — keys: s_v, mask, text
+        Returns:
+            total_loss: scalar for .backward()
+            log_dict:   per-loss float values for logging
+        """
+        s_v = batch["s_v"]      # [B, N, 1408]
+        mask = batch["mask"]    # [B, N] bool
+        text = batch["text"]    # list[str]
+        device = s_v.device
+
+        # 1. Q-Former: clip sequence → query tokens
+        qf_out = self.qformer(s_v, mask)
+        query_output = qf_out["query_output"]               # [B, Q, 768]
+
+        # 2. Project queries into LM embedding space
+        lm_inputs = self.projection(query_output)           # [B, Q, lm_dim]
+
+        # All Q tokens are valid — no padding in the query sequence
+        encoder_attn_mask = torch.ones(
+            lm_inputs.size(0), lm_inputs.size(1),
+            dtype=torch.long, device=device,
+        )
+
+        # 3. Tokenise targets; run mT5 with teacher forcing
+        tok = self.lm_tokenizer(text, device)
+        lm_out = self.lm(
+            inputs_embeds=lm_inputs,
+            attention_mask=encoder_attn_mask,
+            labels=tok["labels"],
+        )
+        lm_loss = lm_out.loss
+        assert not torch.isnan(lm_loss), "NaN in LM loss"
+
+        total_loss = lm_loss
+        log_dict: dict = {"loss_lm": lm_loss.item()}
+
+        # 4. Optional JEPA auxiliary term
+        if self.jepa_aux_weight > 0.0:
+            text_embeds = self.text_encoder(text)["target_embedding"]
+            s_y_hat = self.predictor(query_output)
+            jepa_loss = self.jepa_loss_fn(s_y_hat, text_embeds.detach())
+            total_loss = lm_loss + self.jepa_aux_weight * jepa_loss
+            log_dict["loss_jepa_aux"] = jepa_loss.item()
+
+        log_dict["loss_total"] = total_loss.item()
+        return total_loss, log_dict
+
+    # ------------------------------------------------------------------ #
+    #  Checkpoint helpers                                                  #
+    # ------------------------------------------------------------------ #
+
+    def load_stage1_checkpoint(self, path: str) -> int:
+        """Load Q-Former (and predictor if present) from a Stage-1 checkpoint."""
+        ckpt = torch.load(path, map_location="cpu")
+        missing, unexpected = self.qformer.load_state_dict(ckpt["qformer"], strict=False)
+        if missing:
+            print(f"[Stage2] Q-Former missing keys: {missing}")
+        if unexpected:
+            print(f"[Stage2] Q-Former unexpected keys: {unexpected}")
+        if self.predictor is not None and "predictor" in ckpt:
+            self.predictor.load_state_dict(ckpt["predictor"])
+        return ckpt.get("epoch", 0)
+
+    def save_checkpoint(self, path: str, epoch: int, optimizer=None):
+        """Save trainable Stage-2 state (Q-Former + projection; not the frozen LM)."""
+        ckpt = {
+            "epoch": epoch,
+            "qformer": self.qformer.state_dict(),
+            "projection": self.projection.state_dict(),
+        }
+        if self.predictor is not None:
+            ckpt["predictor"] = self.predictor.state_dict()
+        if optimizer is not None:
+            ckpt["optimizer"] = optimizer.state_dict()
+        torch.save(ckpt, path)
+
+    def load_checkpoint(self, path: str) -> int:
+        """Resume from a Stage-2 checkpoint."""
+        ckpt = torch.load(path, map_location="cpu")
+        self.qformer.load_state_dict(ckpt["qformer"])
+        self.projection.load_state_dict(ckpt["projection"])
+        if self.predictor is not None and "predictor" in ckpt:
+            self.predictor.load_state_dict(ckpt["predictor"])
+        return ckpt.get("epoch", 0)
