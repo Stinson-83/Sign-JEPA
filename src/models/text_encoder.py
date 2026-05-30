@@ -46,8 +46,9 @@ class FrozenTextEncoder(nn.Module):
         assert actual_dim == self.embed_dim, \
             f"Config text_embed_dim mismatch: Expected {self.embed_dim}, got {actual_dim} from {self.model_name}"
         
-        # Load the matching tokenizer
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        # Load the matching tokenizer (use_fast=False avoids SentencePiece→tiktoken
+        # conversion failures seen with some cached mT5 snapshots)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name, use_fast=False)
         
         # Strictly freeze all parameters to prevent memory leaks and unintended training
         for param in self.embed_layer.parameters():

@@ -68,6 +68,10 @@ if __name__ == "__main__":
     loss = loss_fn(logits, labels)
     print(f"  VTM loss: {loss.item():.4f}")
     assert loss.dim() == 0
-    assert loss.requires_grad
+
+    # requires_grad only flows through if inputs require grad
+    logits_g = torch.randn(N, 2, requires_grad=True)
+    loss_g = loss_fn(logits_g, labels)
+    assert loss_g.requires_grad
 
     print("All VTM loss checks passed.")
