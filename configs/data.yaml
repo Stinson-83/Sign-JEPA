@@ -12,6 +12,10 @@ data:
   
   embedding_dim: 1408                   # V-JEPA2.1 ViT-Giant output dim
   max_seq_len: 80                       # truncate videos longer than this (clip-level)
+
+  # Spatial pooling — applied by precompute_spatial_pooling.py to reduce
+  # raw [N_clips, N_patches, D] embeddings to [N_clips, D]
+  spatial_pool_type: "mean"             # "mean" | "cls" | "max" | "attention" (future)
   
   batch_size: 32
   num_workers: 4
