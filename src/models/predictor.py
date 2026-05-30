@@ -35,7 +35,7 @@ class JEPAPredictor(nn.Module):
 
         self.query_dim = getattr(cfg.model, "query_dim", 768)
         self.text_embed_dim = getattr(cfg.model, "text_embed_dim", 768)
-        self.num_t = getattr(cfg.model, "num_t_queries", 64)
+        self.num_t = getattr(cfg.model, "num_t_queries", 28)
         self.num_sm = getattr(cfg.model, "num_sm_queries", 4)
 
         self.pool_source = getattr(cfg.model, "predictor_pool_source", "summary")

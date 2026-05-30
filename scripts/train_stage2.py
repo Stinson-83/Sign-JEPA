@@ -107,6 +107,7 @@ def main():
         logger=logger,
         device=device,
         bleu_eval_batches=args.bleu_eval_batches,
+        resumed=args.resume is not None,
     )
     trainer.train()
     logger.finish()

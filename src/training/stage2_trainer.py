@@ -45,6 +45,7 @@ class Stage2Trainer:
         logger: Logger,
         device: torch.device,
         bleu_eval_batches: int = 0,
+        resumed: bool = False,
     ):
         self.cfg = cfg
         self.s2 = cfg.stage2
@@ -55,13 +56,15 @@ class Stage2Trainer:
         self.device = device
         self.bleu_eval_batches = bleu_eval_batches
 
-        # Load Stage-1 Q-Former weights before building the optimiser
-        s1_ckpt = getattr(self.s2, "stage1_checkpoint", None)
-        if s1_ckpt:
-            resumed_epoch = self.pipeline.load_stage1_checkpoint(s1_ckpt)
-            self.logger.info(
-                f"Loaded Stage-1 checkpoint '{s1_ckpt}' (epoch {resumed_epoch})"
-            )
+        # Load Stage-1 Q-Former weights — skipped when resuming a Stage-2 checkpoint
+        # to avoid overwriting the already-trained Stage-2 Q-Former.
+        if not resumed:
+            s1_ckpt = getattr(self.s2, "stage1_checkpoint", None)
+            if s1_ckpt:
+                resumed_epoch = self.pipeline.load_stage1_checkpoint(s1_ckpt)
+                self.logger.info(
+                    f"Loaded Stage-1 checkpoint '{s1_ckpt}' (epoch {resumed_epoch})"
+                )
 
         self.optimizer = self._build_optimizer()
         self.scheduler = get_cosine_schedule_with_warmup(

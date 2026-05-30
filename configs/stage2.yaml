@@ -9,7 +9,9 @@ stage2:
   projection_lr: 1.0e-4                   # newly added, train faster
   
   # Optionally retain the JEPA loss as auxiliary regularization
-  jepa_aux_weight: 0.1                    # 0.0 to disable
+  # Disabled: the LM loss already provides stronger token-level supervision
+  # directly through the Q-Former. Set > 0 only to ablate.
+  jepa_aux_weight: 0.0
   
   # Optimizer
   optimizer:

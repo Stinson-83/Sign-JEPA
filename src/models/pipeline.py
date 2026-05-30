@@ -18,6 +18,7 @@ from transformers import BertTokenizer
 from src.models.qformer import SignLanguageVideoQFormer
 from src.models.predictor import JEPAPredictor
 from src.models.text_encoder import FrozenTextEncoder
+from src.models.attention_masks import make_vtm_self_attention_mask, make_vtg_self_attention_mask
 from src.losses.vtc import VTCLoss
 from src.losses.vtm import VTMLoss
 from src.data.hard_negatives import HardNegativeMiner
@@ -52,10 +53,10 @@ class SignLanguageStage1Pipeline(nn.Module):
 
         # ── task heads ──────────────────────────────────────────────
         self.vtm_head = nn.Linear(query_dim, 2)          # binary match head
-        self.lm_head = nn.Linear(query_dim, 30522, bias=False)  # BERT vocab
-
         # ── tokenizer (for VTM / VTG text input to Q-Former) ──────
         self.tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
+
+        self.lm_head = nn.Linear(query_dim, self.tokenizer.vocab_size, bias=False)
 
         # ── losses ──────────────────────────────────────────────────
         vtc_temp = getattr(cfg.stage1.vtc, "temperature", 0.07)
@@ -109,12 +110,17 @@ class SignLanguageStage1Pipeline(nn.Module):
     def _compute_vtm(self, s_v, mask, tok, video_norm, text_norm, epoch):
         """Video-Text Matching with hard negatives from VTC similarities."""
         B = s_v.size(0)
+        L = tok["input_ids"].size(1)
+        device = s_v.device
 
         # ── positive pairs ──────────────────────────────────────────
+        pos_vtm_mask = make_vtm_self_attention_mask(
+            self.total_queries, L, tok["attention_mask"]
+        )
         pos_out = self.qformer(
             s_v, mask,
             text_input_ids=tok["input_ids"],
-            text_attention_mask=tok["attention_mask"],
+            full_attn_mask=pos_vtm_mask,
         )
         pos_logits = self.vtm_head(pos_out["query_output"][:, 0, :])  # [B, 2]
 
@@ -128,10 +134,13 @@ class SignLanguageStage1Pipeline(nn.Module):
         neg_text_ids = tok["input_ids"][neg_text_idx]
         neg_text_mask = tok["attention_mask"][neg_text_idx]
 
+        neg_vtm_mask = make_vtm_self_attention_mask(
+            self.total_queries, L, neg_text_mask
+        )
         neg_out = self.qformer(
             s_v_neg, mask_neg,
             text_input_ids=neg_text_ids,
-            text_attention_mask=neg_text_mask,
+            full_attn_mask=neg_vtm_mask,
         )
         neg_logits = self.vtm_head(neg_out["query_output"][:, 0, :])
 
@@ -141,11 +150,16 @@ class SignLanguageStage1Pipeline(nn.Module):
         return self.vtm_loss_fn(all_logits, labels)
 
     def _compute_vtg(self, s_v, mask, tok):
-        """Video-grounded Text Generation (teacher-forced LM)."""
+        """Video-grounded Text Generation with causal masking (teacher-forced LM)."""
+        L = tok["input_ids"].size(1)
+
+        vtg_mask = make_vtg_self_attention_mask(
+            self.total_queries, L, tok["attention_mask"]
+        )
         vtg_out = self.qformer(
             s_v, mask,
             text_input_ids=tok["input_ids"],
-            text_attention_mask=tok["attention_mask"],
+            full_attn_mask=vtg_mask,
         )
         text_hidden = vtg_out["text_output"]              # [B, L, 768]
         lm_logits = self.lm_head(text_hidden)             # [B, L, V]
@@ -216,9 +230,9 @@ class SignLanguageStage1Pipeline(nn.Module):
         pipeline.predictor = JEPAPredictor(cfg)
         pipeline.text_encoder = FrozenTextEncoder(cfg)
 
-        pipeline.vtm_head = nn.Linear(query_dim, 2)
-        pipeline.lm_head = nn.Linear(query_dim, 30522, bias=False)
         pipeline.tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
+        pipeline.vtm_head = nn.Linear(query_dim, 2)
+        pipeline.lm_head = nn.Linear(query_dim, pipeline.tokenizer.vocab_size, bias=False)
 
         vtc_temp = getattr(cfg.stage1.vtc, "temperature", 0.07)
         jepa_type = getattr(cfg.stage1.jepa, "loss_type", "mse")
@@ -334,7 +348,7 @@ class SignLanguageStage2Pipeline(nn.Module):
     @staticmethod
     def _apply_lora(lm, rank: int):
         try:
-            from peft import get_peft_model, LoraConfig, TaskType
+            from peft import get_peft_model, LoraConfig, TaskType  # type: ignore[import-not-found]
         except ImportError:
             raise ImportError("peft is required for LoRA: pip install peft")
         lora_cfg = LoraConfig(

@@ -103,20 +103,25 @@ class SignLanguageVideoQFormer(nn.Module):
         mask: torch.Tensor,
         text_input_ids: torch.Tensor = None,
         text_attention_mask: torch.Tensor = None,
+        full_attn_mask: torch.Tensor = None,
         return_dict: bool = True
     ) -> dict | tuple:
         """
         Args:
-            s_v (torch.Tensor): Semantic temporal video clips [B, N_max, 1408]
-            mask (torch.Tensor): Visual mask [B, N_max] (True = real clip, False = padding)
-            text_input_ids (torch.Tensor, optional): Text token IDs [B, L]
-            text_attention_mask (torch.Tensor, optional): Text mask [B, L]
-            
+            s_v:               [B, N_max, 1408] — temporal clip embeddings
+            mask:              [B, N_max] bool  — True = real clip, False = padding
+            text_input_ids:    [B, L] optional  — text token IDs for VTM / VTG
+            text_attention_mask: [B, L] optional — text padding mask (ignored when
+                               full_attn_mask is provided)
+            full_attn_mask:    [B, Q+L, Q+L] optional — pre-built self-attention mask
+                               for the combined query+text sequence.  Pass this for VTG
+                               (causal) and VTM (bidirectional with query→text blocked)
+                               instead of the plain text padding mask.  HF handles both
+                               2-D and 3-D attention_mask inputs natively.
         Returns:
             dict containing:
                 - query_output: [B, Q, 768]
-                - predictor_output: [B, Q, 768] (Mapped output for JEPA alignment)
-                - text_output: [B, L, 768] (If text input is provided)
+                - text_output:  [B, L, 768] (only when text_input_ids is provided)
         """
         assert s_v.dim() == 3, f"Expected s_v 3D [B, N, 1408], got {s_v.dim()}D"
         assert mask.dim() == 2, f"Expected mask 2D [B, N], got {mask.dim()}D"
@@ -147,12 +152,16 @@ class SignLanguageVideoQFormer(nn.Module):
         query_embeds = self.query_tokens.expand(B, -1, -1)
         
         # 4. Forward pass through modified Q-Former
+        # When full_attn_mask is provided (VTG causal / VTM bidirectional-blocked),
+        # pass it directly as attention_mask.  HF accepts [B, Q+L, Q+L] natively.
+        # Otherwise fall back to the standard [B, L] text padding mask.
+        self_attn_mask = full_attn_mask if full_attn_mask is not None else text_attention_mask
         outputs = self.qformer(
             query_embeds=query_embeds,
             encoder_hidden_states=encoder_hidden_states,
             encoder_attention_mask=encoder_attention_mask,
             input_ids=text_input_ids,
-            attention_mask=text_attention_mask,
+            attention_mask=self_attn_mask,
             return_dict=True,
         )
         

@@ -1,27 +1,28 @@
 # configs/model.yaml
-qformer:
-  init_checkpoint: "Salesforce/blip2-opt-2.7b"   # init weights from BLIP-2
-  num_queries: 32
-  hidden_dim: 768
-  num_layers: 12
+model:
+  # ── Q-Former ────────────────────────────────────────────────────────────
+  qformer_name: "Salesforce/blip2-opt-2.7b"   # HF model to init from
+  query_dim: 768                               # Q-Former hidden dim
+  num_t_queries: 28                            # temporal query tokens
+  num_sm_queries: 4                            # summary query tokens (total = 32)
+  vjepa_dim: 1408                              # V-JEPA2.1 clip embedding dim
 
-predictor:
-  hidden_dim: 1536
-  layers: 2
-  pool_source: "summary"      # or "all"
-  pool_type: "mean"           # or "attention"
+  # ── Predictor ψ (JEPA head) ─────────────────────────────────────────────
+  predictor_hidden_dim: 1536
+  predictor_layers: 2
+  predictor_pool_source: "summary"             # "summary" | "all"
+  predictor_pool_type: "mean"                  # "mean"    | "attention"
 
-text_encoder:
-  model_name: "google/mt5-base"
-  output_dim: 768
-  frozen: true
+  # ── Text encoder f_T (frozen, produces JEPA targets) ────────────────────
+  text_encoder_name: "google/mt5-base"
+  text_embed_dim: 768
 
-projection:                               # π for Stage 2
-  input_dim: 768                          # Q-Former output dim
-  output_dim: 768                         # mT5-base hidden dim (change if using LLaMA)
+  # ── Projection π (Q-Former → LM bridge, Stage 2) ────────────────────────
+  projection:
+    input_dim: 768                             # Q-Former output dim
+    output_dim: 768                            # mT5-base hidden dim
 
-lm:
-  model_name: "google/mt5-base"
-  frozen: true
-  use_lora: false                         # flip to true for LLaMA later
-  lora_rank: 16
+  # ── Language model (Stage 2) ─────────────────────────────────────────────
+  lm_model_name: "google/mt5-base"
+  lm_use_lora: false                           # flip to true for LoRA fine-tuning
+  lm_lora_rank: 16
