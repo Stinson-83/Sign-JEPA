@@ -28,7 +28,12 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage-1 training")
     p.add_argument(
         "--pretrained", action="store_true",
-        help="Initialise Q-Former from BLIP-2 pretrained weights"
+        help="Initialise Q-Former from BLIP-2 pretrained weights (~5 GB download)"
+    )
+    p.add_argument(
+        "--bert_init", action="store_true",
+        help="Initialise QFormer self-attention layers from bert-base-uncased (~440 MB). "
+             "Better than random init, much cheaper than full BLIP-2."
     )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -77,6 +82,10 @@ def main():
     # ── Pipeline ─────────────────────────────────────────────────────────
     if args.pretrained:
         pipeline = SignLanguageStage1Pipeline.from_pretrained(cfg)
+    elif args.bert_init:
+        from src.models.qformer import SignLanguageVideoQFormer
+        pipeline = SignLanguageStage1Pipeline(cfg)
+        pipeline.qformer = SignLanguageVideoQFormer.from_bert_weights(cfg)
     else:
         pipeline = SignLanguageStage1Pipeline(cfg)
 

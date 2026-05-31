@@ -1,11 +1,17 @@
 # configs/model.yaml
 model:
   # ── Q-Former ────────────────────────────────────────────────────────────
-  qformer_name: "Salesforce/blip2-opt-2.7b"   # HF model to init from
   query_dim: 768                               # Q-Former hidden dim
   num_t_queries: 28                            # temporal query tokens
   num_sm_queries: 4                            # summary query tokens (total = 32)
-  vjepa_dim: 1408                              # V-JEPA2.1 clip embedding dim
+  vjepa_dim: 1024                              # input embedding dim (1024 or 1408)
+
+  # Q-Former transformer architecture (all from scratch, no HF download)
+  qformer_num_layers: 12
+  qformer_num_heads: 12
+  qformer_intermediate_size: 3072
+  qformer_encoder_hidden_size: 1408            # cross-attn KV dim; vis_proj maps vjepa_dim → this
+  qformer_cross_attn_freq: 2                   # add cross-attn every N layers
 
   # ── Predictor ψ (JEPA head) ─────────────────────────────────────────────
   predictor_hidden_dim: 1536

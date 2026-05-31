@@ -61,10 +61,15 @@ class Logger:
         """Log a dict of scalar metrics to console and wandb."""
         if not self.enabled:
             return
-        parts = [
-            f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}"
-            for k, v in metrics.items()
-        ]
+        parts = []
+        for k, v in metrics.items():
+            if isinstance(v, float):
+                # LR is tiny (e.g. 1e-5) — use scientific notation so it never shows as 0.0000
+                fmt = f"{k}={v:.2e}" if k == "lr" else f"{k}={v:.4f}"
+            else:
+                fmt = f"{k}={v}"
+            parts.append(fmt)
+
         prefix = f"step={step}  " if step is not None else ""
         _log.info(prefix + "  ".join(parts))
         if self._wandb is not None:

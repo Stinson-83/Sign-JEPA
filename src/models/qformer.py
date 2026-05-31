@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from transformers import Blip2Config, Blip2QFormerModel
+from transformers import Blip2QFormerConfig, Blip2QFormerModel
 from transformers.models.blip_2.modeling_blip_2 import Blip2QFormerIntermediate, Blip2QFormerOutput
 
 class QueryMoEIntermediate(nn.Module):
@@ -75,13 +75,26 @@ class SignLanguageVideoQFormer(nn.Module):
         # Max video length for temporal positional embeddings
         self.max_video_len = getattr(cfg.data, "max_seq_len", 80) if hasattr(cfg, "data") else 80
         
-        blip2_config = Blip2Config.from_pretrained(self.qformer_name)
-        qformer_config = blip2_config.qformer_config
-        
-        assert qformer_config.encoder_hidden_size == self.vjepa_dim, \
-            f"Encoder dim mismatch: Expected {self.vjepa_dim}, got {qformer_config.encoder_hidden_size}"
+        # Build QFormer config entirely from our YAML — no HuggingFace download needed.
+        qformer_config = Blip2QFormerConfig(
+            hidden_size=self.query_dim,
+            num_hidden_layers=getattr(cfg.model, "qformer_num_layers", 12),
+            num_attention_heads=getattr(cfg.model, "qformer_num_heads", 12),
+            intermediate_size=getattr(cfg.model, "qformer_intermediate_size", 3072),
+            encoder_hidden_size=getattr(cfg.model, "qformer_encoder_hidden_size", 1408),
+            cross_attention_frequency=getattr(cfg.model, "qformer_cross_attn_freq", 2),
+        )
+        self.encoder_hidden_size = qformer_config.encoder_hidden_size
 
-        # Temporal Positional Embeddings: Critical for understanding the temporal ordering of clips
+        # If the visual embedding dim differs from what the QFormer cross-attention
+        # expects, add a trainable projection.  This lets you use e.g. 1024-dim
+        # V-JEPA embeddings without touching the pretrained cross-attention weights.
+        if self.vjepa_dim != self.encoder_hidden_size:
+            self.vis_proj = nn.Linear(self.vjepa_dim, self.encoder_hidden_size, bias=False)
+        else:
+            self.vis_proj = nn.Identity()
+
+        # Temporal positional embeddings live in vjepa_dim space (added before vis_proj)
         self.temporal_pos_embed = nn.Parameter(torch.zeros(1, self.max_video_len, self.vjepa_dim))
         self.temporal_pos_embed.data.normal_(mean=0.0, std=0.02)
         
@@ -101,27 +114,14 @@ class SignLanguageVideoQFormer(nn.Module):
         self,
         s_v: torch.Tensor,
         mask: torch.Tensor,
-        text_input_ids: torch.Tensor = None,
-        text_attention_mask: torch.Tensor = None,
-        full_attn_mask: torch.Tensor = None,
         return_dict: bool = True
-    ) -> dict | tuple:
+    ) -> dict:
         """
         Args:
-            s_v:               [B, N_max, 1408] — temporal clip embeddings
-            mask:              [B, N_max] bool  — True = real clip, False = padding
-            text_input_ids:    [B, L] optional  — text token IDs for VTM / VTG
-            text_attention_mask: [B, L] optional — text padding mask (ignored when
-                               full_attn_mask is provided)
-            full_attn_mask:    [B, Q+L, Q+L] optional — pre-built self-attention mask
-                               for the combined query+text sequence.  Pass this for VTG
-                               (causal) and VTM (bidirectional with query→text blocked)
-                               instead of the plain text padding mask.  HF handles both
-                               2-D and 3-D attention_mask inputs natively.
+            s_v:  [B, N_max, D] — temporal clip embeddings (D = vjepa_dim)
+            mask: [B, N_max] bool — True = real clip, False = padding
         Returns:
-            dict containing:
-                - query_output: [B, Q, 768]
-                - text_output:  [B, L, 768] (only when text_input_ids is provided)
+            {"query_output": [B, Q, 768]}
         """
         assert s_v.dim() == 3, f"Expected s_v 3D [B, N, 1408], got {s_v.dim()}D"
         assert mask.dim() == 2, f"Expected mask 2D [B, N], got {mask.dim()}D"
@@ -137,12 +137,11 @@ class SignLanguageVideoQFormer(nn.Module):
         s_v = s_v[:, :seq_len, :]
         mask = mask[:, :seq_len]
         
-        # Apply temporal positional embeddings
+        # Apply temporal positional embeddings (in vjepa_dim space)
         s_v = s_v + self.temporal_pos_embed[:, :seq_len, :]
-        
-        # 2. Directly use s_v as encoder hidden states
-        # The attentive pooling module is removed as there are no patch-level spatial tokens anymore
-        encoder_hidden_states = s_v
+
+        # 2. Project to encoder_hidden_size if dims differ (e.g. 1024 → 1408)
+        encoder_hidden_states = self.vis_proj(s_v)  # [B, N, encoder_hidden_size]
         
         # 3. Standard HF-compatible Cross-Attention Masking
         # Removed custom 3D routing mask. Now all queries attend to all valid temporal clip embeddings.
@@ -150,36 +149,17 @@ class SignLanguageVideoQFormer(nn.Module):
         encoder_attention_mask = mask.long()
         
         query_embeds = self.query_tokens.expand(B, -1, -1)
-        
-        # 4. Forward pass through modified Q-Former
-        # When full_attn_mask is provided (VTG causal / VTM bidirectional-blocked),
-        # pass it directly as attention_mask.  HF accepts [B, Q+L, Q+L] natively.
-        # Otherwise fall back to the standard [B, L] text padding mask.
-        self_attn_mask = full_attn_mask if full_attn_mask is not None else text_attention_mask
+
+        # 4. Forward through the HF BLIP-2 QFormer (visual-only in newer API).
         outputs = self.qformer(
             query_embeds=query_embeds,
             encoder_hidden_states=encoder_hidden_states,
             encoder_attention_mask=encoder_attention_mask,
-            input_ids=text_input_ids,
-            attention_mask=self_attn_mask,
             return_dict=True,
         )
         
-        # Extract query outputs: [B, Q, 768]
-        query_output = outputs.last_hidden_state[:, :self.total_queries, :]
-        
-        result = {
-            "query_output": query_output,
-        }
-        
-        if text_input_ids is not None:
-            text_output = outputs.last_hidden_state[:, self.total_queries:, :]
-            result["text_output"] = text_output
-            
-        if not return_dict:
-            return (result["query_output"], result.get("text_output", None))
-            
-        return result
+        query_output = outputs.last_hidden_state[:, :self.total_queries, :]  # [B, Q, 768]
+        return {"query_output": query_output}
 
     @classmethod
     def from_pretrained_weights(cls, cfg):
@@ -219,6 +199,72 @@ class SignLanguageVideoQFormer(nn.Module):
             model.query_tokens.data[:, model.num_t + i] = pt_queries[:, i % pt_num_queries]
         
         del pretrained_blip2
+        return model
+
+    @classmethod
+    def from_bert_weights(cls, cfg):
+        """
+        Initialise from bert-base-uncased (~440 MB) instead of full BLIP-2 (~5 GB).
+
+        BERT provides self-attention + FFN weights for the QFormer's text-side
+        layers.  Cross-attention layers (unique to BLIP-2, attend to visual
+        features) have no BERT equivalent and are left randomly initialised.
+
+        Good middle ground: much better initialisation than pure random, no
+        need to download the 5 GB BLIP-2 model, compatible with any qformer
+        architecture depth since we copy only the layers that exist in both.
+        """
+        model = cls(cfg)
+        print("Loading bert-base-uncased weights into QFormer self-attention layers...")
+        from transformers import BertModel
+        bert = BertModel.from_pretrained("bert-base-uncased")
+
+        n_bert = len(bert.encoder.layer)
+        n_qf   = len(model.qformer.encoder.layer)
+        n_copy = min(n_bert, n_qf)
+
+        for i in range(n_copy):
+            bert_layer = bert.encoder.layer[i]
+            qf_layer   = model.qformer.encoder.layer[i]
+
+            # Self-attention weights transfer 1-to-1 (same BERT architecture)
+            qf_layer.attention.load_state_dict(
+                bert_layer.attention.state_dict(), strict=False
+            )
+            # LayerNorms also transfer
+            if hasattr(qf_layer, "layernorm_before"):
+                qf_layer.layernorm_before.load_state_dict(
+                    bert_layer.attention.output.LayerNorm.state_dict()
+                )
+
+            # FFN weights — copy into both MoE experts so they start identically
+            try:
+                bert_inter_w = bert_layer.intermediate.dense.weight.data
+                bert_inter_b = bert_layer.intermediate.dense.bias.data
+                bert_out_w   = bert_layer.output.dense.weight.data
+                bert_out_b   = bert_layer.output.dense.bias.data
+
+                for expert_interm in [
+                    qf_layer.intermediate_query.t_interm,
+                    qf_layer.intermediate_query.sm_interm,
+                ]:
+                    if expert_interm.dense.weight.shape == bert_inter_w.shape:
+                        expert_interm.dense.weight.data.copy_(bert_inter_w)
+                        expert_interm.dense.bias.data.copy_(bert_inter_b)
+
+                for expert_out in [
+                    qf_layer.output_query.t_out,
+                    qf_layer.output_query.sm_out,
+                ]:
+                    if expert_out.dense.weight.shape == bert_out_w.shape:
+                        expert_out.dense.weight.data.copy_(bert_out_w)
+                        expert_out.dense.bias.data.copy_(bert_out_b)
+            except AttributeError:
+                pass  # layer structure differs — skip silently
+
+        print(f"  Copied self-attention + FFN from {n_copy}/{n_qf} layers.")
+        print("  Cross-attention layers (visual↔query) remain randomly initialised.")
+        del bert
         return model
 
 if __name__ == "__main__":

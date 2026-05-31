@@ -24,20 +24,26 @@ class SignTranslationDataset(Dataset):
         id_column: str = "embedding_id",
         text_column: str = "transcript",
         embeddings_dir: str = "embeddings",
+        csv_path: str | None = None,
         max_seq_len: int | None = None,
         embedding_ext: str = ".pt",
     ):
         self.root = Path(root)
+        # If embeddings_dir is an absolute path, pathlib will ignore self.root
         self.embeddings_dir = self.root / embeddings_dir
         self.id_column = id_column
         self.text_column = text_column
         self.max_seq_len = max_seq_len
         self.embedding_ext = embedding_ext
 
-        csv_path = self.root / f"{split}.csv"
-        if not csv_path.exists():
-            raise FileNotFoundError(f"Split CSV not found: {csv_path}")
-        self.df = pd.read_csv(csv_path)
+        if csv_path is not None:
+            resolved_csv_path = self.root / csv_path
+        else:
+            resolved_csv_path = self.root / f"{split}.csv"
+
+        if not resolved_csv_path.exists():
+            raise FileNotFoundError(f"Split CSV not found: {resolved_csv_path}")
+        self.df = pd.read_csv(resolved_csv_path)
 
         # validate that the expected columns exist
         for col in (id_column, text_column):
@@ -102,12 +108,16 @@ class SignTranslationDataset(Dataset):
     @classmethod
     def from_config(cls, cfg, split: str) -> "SignTranslationDataset":
         """Convenience constructor that reads from a loaded config object."""
+        csv_key = f"{split}_csv"
+        csv_path = getattr(cfg.data, csv_key, None)
+        
         return cls(
             root=cfg.data.root,
             split=split,
             id_column=cfg.data.id_column,
             text_column=cfg.data.text_column,
             embeddings_dir=cfg.data.embeddings_dir,
+            csv_path=csv_path,
             max_seq_len=getattr(cfg.data, "max_seq_len", None),
         )
 

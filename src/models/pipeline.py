@@ -18,7 +18,6 @@ from transformers import BertTokenizer
 from src.models.qformer import SignLanguageVideoQFormer
 from src.models.predictor import JEPAPredictor
 from src.models.text_encoder import FrozenTextEncoder
-from src.models.attention_masks import make_vtm_self_attention_mask, make_vtg_self_attention_mask
 from src.losses.vtc import VTCLoss
 from src.losses.vtm import VTMLoss
 from src.data.hard_negatives import HardNegativeMiner
@@ -52,10 +51,11 @@ class SignLanguageStage1Pipeline(nn.Module):
         self.text_encoder = FrozenTextEncoder(cfg)
 
         # ── task heads ──────────────────────────────────────────────
-        self.vtm_head = nn.Linear(query_dim, 2)          # binary match head
-        # ── tokenizer (for VTM / VTG text input to Q-Former) ──────
+        # VTM: takes [video_embed; text_embed] concatenated → 2-class head
+        self.vtm_head = nn.Linear(2 * query_dim, 2)
+        # VTG: fresh word embedding table (trained from scratch during Stage 1)
         self.tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
-
+        self.word_embeddings = nn.Embedding(self.tokenizer.vocab_size, query_dim)
         self.lm_head = nn.Linear(query_dim, self.tokenizer.vocab_size, bias=False)
 
         # ── losses ──────────────────────────────────────────────────
@@ -107,64 +107,42 @@ class SignLanguageStage1Pipeline(nn.Module):
         s_y_hat = self.predictor(query_output)        # [B, D]
         return self.jepa_loss_fn(s_y_hat, text_embeds.detach())
 
-    def _compute_vtm(self, s_v, mask, tok, video_norm, text_norm, epoch):
-        """Video-Text Matching with hard negatives from VTC similarities."""
-        B = s_v.size(0)
-        L = tok["input_ids"].size(1)
-        device = s_v.device
+    def _compute_vtm(self, query_output, text_embeds, video_norm, text_norm, epoch):
+        """Video-Text Matching with hard negatives.
 
-        # ── positive pairs ──────────────────────────────────────────
-        pos_vtm_mask = make_vtm_self_attention_mask(
-            self.total_queries, L, tok["attention_mask"]
-        )
-        pos_out = self.qformer(
-            s_v, mask,
-            text_input_ids=tok["input_ids"],
-            full_attn_mask=pos_vtm_mask,
-        )
-        pos_logits = self.vtm_head(pos_out["query_output"][:, 0, :])  # [B, 2]
+        The newer HF BLIP-2 has no text branch in the QFormer, so VTM is
+        implemented by concatenating mean-pooled video and text embeddings
+        and running them through a binary classification head.
+        """
+        video_embed = self.pool_visual(query_output)      # [B, D]
 
-        # ── negative pairs (miner handles warmup scheduling) ────────
         neg_info = self.hard_neg_miner.mine(video_norm, text_norm, epoch=epoch)
-        neg_video_idx = neg_info["neg_video_idx"]          # [N_neg]
-        neg_text_idx = neg_info["neg_text_idx"]            # [N_neg]
+        neg_v = neg_info["neg_video_idx"]                 # [N_neg]
+        neg_t = neg_info["neg_text_idx"]                  # [N_neg]
 
-        s_v_neg = s_v[neg_video_idx]
-        mask_neg = mask[neg_video_idx]
-        neg_text_ids = tok["input_ids"][neg_text_idx]
-        neg_text_mask = tok["attention_mask"][neg_text_idx]
+        # positive pairs: matched (video_i, text_i)
+        pos_input = torch.cat([video_embed, text_embeds], dim=-1)       # [B, 2D]
+        pos_logits = self.vtm_head(pos_input)                           # [B, 2]
 
-        neg_vtm_mask = make_vtm_self_attention_mask(
-            self.total_queries, L, neg_text_mask
-        )
-        neg_out = self.qformer(
-            s_v_neg, mask_neg,
-            text_input_ids=neg_text_ids,
-            full_attn_mask=neg_vtm_mask,
-        )
-        neg_logits = self.vtm_head(neg_out["query_output"][:, 0, :])
+        # negative pairs: mismatched (video_neg, text_neg)
+        neg_input = torch.cat([video_embed[neg_v], text_embeds[neg_t]], dim=-1)  # [N_neg, 2D]
+        neg_logits = self.vtm_head(neg_input)                           # [N_neg, 2]
 
-        # ── combine & compute loss ──────────────────────────────────
         all_logits = torch.cat([pos_logits, neg_logits], dim=0)
-        labels = neg_info["labels"]                        # [B + N_neg]
-        return self.vtm_loss_fn(all_logits, labels)
+        return self.vtm_loss_fn(all_logits, neg_info["labels"])
 
-    def _compute_vtg(self, s_v, mask, tok):
-        """Video-grounded Text Generation with causal masking (teacher-forced LM)."""
-        L = tok["input_ids"].size(1)
+    def _compute_vtg(self, query_output, tok):
+        """Video-grounded Text Generation.
 
-        vtg_mask = make_vtg_self_attention_mask(
-            self.total_queries, L, tok["attention_mask"]
-        )
-        vtg_out = self.qformer(
-            s_v, mask,
-            text_input_ids=tok["input_ids"],
-            full_attn_mask=vtg_mask,
-        )
-        text_hidden = vtg_out["text_output"]              # [B, L, 768]
-        lm_logits = self.lm_head(text_hidden)             # [B, L, V]
+        Uses self.word_embeddings (trained during Stage 1) to look up text
+        token embeddings, adds mean-pooled visual context to each position,
+        then applies lm_head and computes CE loss.  Gradient reaches the
+        QFormer via query_output.mean().
+        """
+        text_embeds = self.word_embeddings(tok["input_ids"])              # [B, L, D]
+        visual_ctx  = query_output.mean(dim=1, keepdim=True)             # [B, 1, D]
+        lm_logits   = self.lm_head(text_embeds + visual_ctx)             # [B, L, V]
 
-        # Labels: input_ids with padding positions set to -100
         labels = tok["input_ids"].clone()
         labels[tok["attention_mask"] == 0] = -100
         return self.vtg_loss_fn(lm_logits, labels)
@@ -201,8 +179,8 @@ class SignLanguageStage1Pipeline(nn.Module):
         vtc_loss, video_norm, text_norm = self._compute_vtc(query_output, text_embeds)
         losses["vtc"] = vtc_loss
         losses["jepa"] = self._compute_jepa(query_output, text_embeds)
-        losses["vtm"] = self._compute_vtm(s_v, mask, tok, video_norm, text_norm, epoch)
-        losses["vtg"] = self._compute_vtg(s_v, mask, tok)
+        losses["vtm"] = self._compute_vtm(query_output, text_embeds, video_norm, text_norm, epoch)
+        losses["vtg"] = self._compute_vtg(query_output, tok)
 
         total_loss, log_dict = self.combined_loss_fn(losses)
         return total_loss, log_dict
@@ -231,7 +209,8 @@ class SignLanguageStage1Pipeline(nn.Module):
         pipeline.text_encoder = FrozenTextEncoder(cfg)
 
         pipeline.tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
-        pipeline.vtm_head = nn.Linear(query_dim, 2)
+        pipeline.vtm_head = nn.Linear(2 * query_dim, 2)
+        pipeline.word_embeddings = nn.Embedding(pipeline.tokenizer.vocab_size, query_dim)
         pipeline.lm_head = nn.Linear(query_dim, pipeline.tokenizer.vocab_size, bias=False)
 
         vtc_temp = getattr(cfg.stage1.vtc, "temperature", 0.07)
@@ -262,6 +241,7 @@ class SignLanguageStage1Pipeline(nn.Module):
             "qformer": self.qformer.state_dict(),
             "predictor": self.predictor.state_dict(),
             "vtm_head": self.vtm_head.state_dict(),
+            "word_embeddings": self.word_embeddings.state_dict(),
             "lm_head": self.lm_head.state_dict(),
             "vtc_loss_fn": self.vtc_loss_fn.state_dict(),
         }
@@ -275,6 +255,8 @@ class SignLanguageStage1Pipeline(nn.Module):
         self.qformer.load_state_dict(ckpt["qformer"])
         self.predictor.load_state_dict(ckpt["predictor"])
         self.vtm_head.load_state_dict(ckpt["vtm_head"])
+        if "word_embeddings" in ckpt:
+            self.word_embeddings.load_state_dict(ckpt["word_embeddings"])
         self.lm_head.load_state_dict(ckpt["lm_head"])
         if "vtc_loss_fn" in ckpt:
             self.vtc_loss_fn.load_state_dict(ckpt["vtc_loss_fn"])
