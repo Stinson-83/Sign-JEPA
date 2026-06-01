@@ -51,6 +51,14 @@ def beam_search_decode(
     )
 
     # 3. Generate
+    # mT5 was pretrained on span-corruption, so its unconditional prior is to
+    # emit <extra_id_N> sentinel tokens after the decoder-start <pad>.  We
+    # suppress all 100 extra_id tokens so the model must generate real text.
+    # mT5-base vocab_size=250100; extra_id tokens occupy the last 100 slots.
+    tok = pipeline.lm_tokenizer.tok
+    vocab_size = len(tok)
+    bad_words_ids = [[vocab_size - 1 - i] for i in range(100)]
+
     output_ids = pipeline.lm.generate(
         inputs_embeds=lm_inputs,
         attention_mask=encoder_attn_mask,
@@ -58,6 +66,7 @@ def beam_search_decode(
         length_penalty=length_penalty,
         max_new_tokens=max_new_tokens,
         early_stopping=True,
+        bad_words_ids=bad_words_ids,
     )
 
     # 4. Decode token IDs → strings

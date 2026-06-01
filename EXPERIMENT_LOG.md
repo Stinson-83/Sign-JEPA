@@ -51,6 +51,16 @@ Intended for use in the paper/report. Append new entries as experiments run.
 **Reason:** Full encoder forward is expensive and unnecessary for JEPA targets. Mean-pooled token embeddings provide a stable, semantically-grounded target space. The embedding table alone has 192M parameters capturing mT5's multilingual token semantics.  
 **Impact:** ~192M params frozen (appear in total param count but not trainable count).
 
+### A9 — Stage-2 projection with LayerNorm
+**Decision:** `ProjectionLayer` applies `nn.LayerNorm(output_dim)` after the linear transform before passing tokens to the mT5 encoder.  
+**Reason:** A randomly initialised linear projection mapping Q-Former outputs to mT5's input space produced embeddings at the wrong scale, causing the frozen encoder to amplify the mismatch into large gradients and divergence at high LR. LayerNorm keeps each projected token vector in the activation range the mT5 encoder expects regardless of Q-Former output scale.  
+**Impact:** Eliminated projection divergence (B9). Enabled stable training with both low LR (1e-5) and with LoRA at 1e-4.
+
+### A10 — Stage-2 uses LoRA on mT5 (not full freeze)
+**Decision:** `lm_use_lora: true`, rank=16 on mT5 q,v attention matrices (encoder + decoder). ~1.8M additional trainable params.  
+**Reason:** With fully frozen mT5, the decoder's cross-attention cannot adapt to attend to Q-Former visual tokens — it was trained to attend to mT5 text encoder outputs, not visual query vectors. Without LoRA, the loss was stuck at 15–17 (above the random baseline of 12.43) for 500+ steps with zero improvement.  
+**LoRA scope:** `target_modules=["q", "v"]` with `TaskType.SEQ_2_SEQ_LM` — applied to all attention layers in both encoder and decoder.
+
 ---
 
 ## Training Decisions
@@ -69,10 +79,10 @@ Intended for use in the paper/report. Append new entries as experiments run.
 **Observed impact:** Trainable params 212M → 103M. Training proceeded with clear loss decrease from the start.  
 **Note:** When switching to the larger 1408-dim dataset, revisit this — 12 layers may be justified.
 
-### T4 — LR schedule corrected: warmup_steps and total_steps
+### T4 — LR schedule corrected: warmup_steps and total_steps (Stage 1)
 **Decision:** Changed `warmup_steps: 1000 → 300`, `total_steps: 50000 → 15000`.  
 **Reason:**  
-- With 750 steps/epoch, 1000 warmup steps = 1.3 epochs of near-zero LR. The model was barely learning for the first epoch. At step 100 the LR was 1e-5, showing as `0.0000` in logs.  
+- With 750 steps/epoch, 1000 warmup steps = 1.3 epochs of near-zero LR. The model was barely learning for the first epoch.  
 - `total_steps: 50000` was misconfigured — actual training runs 20 × 750 = 15,000 steps. The cosine schedule decays to near-0 at 50K steps, so at step 15K (end of training) the LR was still ~80% of peak — the schedule never completed its decay.  
 **Observed impact:** After fix, JEPA loss dropped 23% in the first 50 steps (13.5 → 10.4). Total loss dropped 33% (26.9 → 18.1) over the first 400 steps.
 
@@ -89,11 +99,24 @@ vtm: 0.0, vtg: 0.0, jepa: 1.0
 # Full model (current)
 vtc: 1.0, vtm: 1.0, vtg: 1.0, jepa: 1.0
 ```
-**TODO:** Run ablations after Stage-1 baseline converges.
+**TODO:** Run ablations after Stage-2 baseline establishes a BLEU-4 floor (done — see R2).
 
 ### T6 — Loss competition between VTG and JEPA during warmup
 **Observation (step 150–200):** As VTG dropped rapidly (8.17 → 7.54 → 6.87), JEPA spiked (10.4 → 10.4 → 11.8) before recovering.  
 **Interpretation:** VTG gradient pulled query tokens toward text-token prediction; this temporarily degraded JEPA alignment. Resolved by step 250 as gradients balanced out. No intervention needed — expected behaviour for competing objectives.
+
+### T7 — Stage-2 LR schedule corrected (same bug as T4)
+**Decision:** `total_steps: 30000 → 6000`, `warmup_steps: 500 → 200` in `stage2.yaml`.  
+**Reason:** With batch_size=32, ~25K training samples, grad_accum_steps=2: ~390 optimizer steps/epoch × 15 epochs ≈ 5,850 actual steps. Setting total_steps=30000 meant the cosine schedule never decayed — LR stayed near peak for all 15 epochs. Actual total steps confirmed as ~375/epoch × 15 = 5,625 once training ran.
+
+### T8 — Stage-2 optimizer: three separate LR groups
+**Decision:** Separate AdamW param groups: Q-Former (1e-5), Projection (1e-5), LoRA (1e-4).  
+**Reason:** LoRA adapters (lora_B initialised to zero) need high LR to warm up quickly. At the shared projection_lr=1e-5, lora_B barely moved after 400+ steps, leaving the decoder unable to adapt to visual tokens. Standard LoRA training uses 1e-4 to 3e-4. Separate groups allow LoRA to warm up fast while Q-Former (already well-trained) and projection stay conservative.  
+**Observed impact:** Loss dropped from 18.45 (warmup peak) to 11.98 within ~150 post-warmup steps, then to 6.95 by step 500.
+
+### T9 — Stage-2 best checkpoint criterion changed to BLEU-4
+**Decision:** `best.pt` now tracks best val/bleu4; `best_loss.pt` tracks best val/loss_lm.  
+**Reason:** In the baseline run, val/loss_lm and val/bleu4 diverged after step 1500. The loss-best checkpoint (step 3000, val loss=4.08) had lower BLEU-4 (0.18) than the BLEU-best checkpoint (step 2000, bleu4=0.28). For a translation task, BLEU is the relevant metric for model selection. Tracking only val loss silently discarded the best-quality checkpoint.
 
 ---
 
@@ -121,24 +144,45 @@ vtc: 1.0, vtm: 1.0, vtg: 1.0, jepa: 1.0
 **Fix:** Tokenizer is now created before the head: `nn.Linear(query_dim, self.tokenizer.vocab_size)`.
 
 ### B6 — Attention mask API break (transformers ≥ 4.44)
-**Bug:** Newer transformers rewrote BLIP-2's internal masking. `Blip2QFormerModel.forward()` now calls `create_bidirectional_mask()` internally. Passing a pre-built `[B, Q+L, Q+L]` mask caused: `RuntimeError: The size of tensor a (32) must match tensor b (53)`. Passing `[B, L]` (text-only mask) then caused: `RuntimeError: size of tensor a (32) must match tensor b (6)` (text mask applied to query self-attention).  
-**Fix:** Pass `attention_mask=None` — the newer API builds all masks internally and does not accept external masks.
+**Bug:** Newer transformers rewrote BLIP-2's internal masking. Passing a pre-built `[B, Q+L, Q+L]` mask caused `RuntimeError: tensor a (32) must match tensor b (53)`. Passing `[B, L]` (text-only mask) caused `RuntimeError: tensor a (32) must match tensor b (6)`.  
+**Fix:** Pass `attention_mask=None` — the newer API builds all masks internally.
 
 ### B7 — Blip2QFormerModel text branch removed (transformers ≥ 4.44)
-**Bug:** Newer transformers completely removed the text branch from `Blip2QFormerModel`. The `forward()` signature no longer accepts `input_ids`; there is no `embeddings` module; `last_hidden_state` only contains query token outputs (not text). VTM and VTG both crashed trying to use text outputs that no longer exist.  
-**Fix:** Redesigned VTM (A6) and VTG (A7) to work without text in the Q-Former.  
-**Root signature change:** `Blip2QFormerModel.forward()` now accepts only: `query_embeds, query_length, attention_mask, head_mask, encoder_hidden_states, encoder_attention_mask, **kwargs`.
+**Bug:** Newer transformers completely removed the text branch from `Blip2QFormerModel`. `forward()` no longer accepts `input_ids`; `last_hidden_state` contains only query token outputs. VTM and VTG both crashed.  
+**Fix:** Redesigned VTM (A6) and VTG (A7) to work without text in the Q-Former.
 
 ### B8 — HuggingFace download on every init
 **Bug:** `SignLanguageVideoQFormer.__init__` called `Blip2Config.from_pretrained(name)` just to get config defaults, triggering a network call even for scratch training.  
-**Fix:** Replaced with `Blip2QFormerConfig(hidden_size=..., num_layers=..., ...)` built directly from YAML values. No network dependency for scratch init.
+**Fix:** Replaced with `Blip2QFormerConfig(...)` built directly from YAML values. No network dependency for scratch init.
+
+### B9 — Stage-2 projection LR divergence
+**Bug:** `projection_lr: 1e-4` caused training divergence at step ~300 (loss 16→29 within 50 steps). Divergence began exactly at warmup peak (step 200).  
+**Root cause:** Frozen mT5 encoder provides clean, large gradients to the projection. With random init and high LR, gradient clipping (norm=1.0) was ineffective — every step made the maximum possible update.  
+**Fix:** (1) Added `nn.LayerNorm(output_dim)` to `ProjectionLayer` (A9). (2) Lowered `projection_lr: 1e-4 → 1e-5`.
+
+### B10 — sacrebleu 2.x API break
+**Bug:** `sacrebleu.corpus_bleu(..., max_ngram_order=n)` crashed with `TypeError: unexpected keyword argument`. sacrebleu 2.x removed the module-level function entirely.  
+**Fix:** Replaced with class-based API: `BLEU(max_ngram_order=n).corpus_score(hypotheses, refs).score`.  
+**Impact:** Crashed Stage-2 training at step 500 before any checkpoint was saved.
+
+### B11 — Frozen mT5 decoder cannot adapt to visual tokens
+**Bug:** With `lm_use_lora: false`, loss stuck at 16–17 (above random 12.43) for 500+ steps with zero improvement. The decoder's cross-attention was pre-trained for mT5 text encoder outputs — it cannot adapt to visual tokens without fine-tuning.  
+**Fix:** Enabled LoRA rank=16 (A10). Loss dropped below random baseline within 150 post-warmup steps.
+
+### B12 — LoRA adapters never activate at shared LR=1e-5
+**Bug:** LoRA parameters (lora_B initialised to zero) placed in the same param group as the projection (lr=1e-5). At this LR, lora_B barely moved after 400+ steps — the decoder cross-attention was effectively still frozen mT5.  
+**Fix:** Separate LoRA param group with lr=1e-4 (T8).
+
+### B13 — Stage-2 best checkpoint tracked by loss, not BLEU
+**Bug:** Trainer saved `best.pt` by `val/loss_lm`. In the baseline run, val loss and BLEU-4 diverged after step 1500: loss continued improving to 4.08 (step 3000) while BLEU peaked at 0.28 (step 2000) and declined to 0.18 (step 3000). The actual best-BLEU checkpoint was never saved.  
+**Fix:** Now saves `best.pt` (best BLEU-4) and `best_loss.pt` (best val loss) separately (T9).
 
 ---
 
 ## Datasets
 
 ### D1 — iSign dataset (1024-dim embeddings)
-- ~30,000 video-text pairs
+- ~30,000 video-text pairs; train: ~24K, val: ~3K
 - V-JEPA embeddings: `[N_clips, 1024]` (already spatially pooled)
 - Used for initial training runs with `vjepa_dim: 1024`
 - Model size reduced (T3) for this dataset size
@@ -151,11 +195,73 @@ vtc: 1.0, vtm: 1.0, vtg: 1.0, jepa: 1.0
 
 ---
 
-## Baseline Results (to be filled)
+## Baseline Results
 
-| Run | VTC | VTM | VTG | JEPA | BLEU-4 | Notes |
-|-----|-----|-----|-----|------|--------|-------|
-| Stage1 scratch 6L (ongoing) | — | — | — | — | — | 30K iSign, 1024-dim |
+| Run | VTC | VTM | VTG | JEPA | BLEU-4 | chrF | Notes |
+|-----|-----|-----|-----|------|--------|------|-------|
+| Stage1 scratch 6L | 0.995 | 0.559 | 4.654 | 11.17 | — | — | 30K iSign, 1024-dim, best at epoch 11/20 |
+| Stage2 baseline | — | — | — | — | **0.28** | 11.95 | Best BLEU at step 2000 (ep 5); val loss diverged from BLEU after ep 4 |
+
+### R0 — Stage 1 training dynamics
+**Best checkpoint at epoch 11/20.** Val loss stopped improving at epoch 11, meaning the model overfit on the 30K dataset after that. Epochs 12–20 degraded or plateaued.  
+**Implication:** For ablation runs, use `epochs: 12` as the effective budget on this dataset, not 20.
+
+### R1 — Stage 1 final loss analysis
+
+**VTC = 0.995** (random baseline for B=32: ln(32) ≈ 3.47) — very strong. Summary queries aligned well to mT5 text embeddings in cosine space.
+
+**VTM = 0.559** (random: ln(2) = 0.693) — converged correctly; model reliably distinguishes matched/mismatched pairs.
+
+**VTG = 4.654** (random: ln(30522) ≈ 10.33) — decent. Word-embedding + visual-context prediction learned reasonable vocabulary statistics.
+
+**JEPA = 11.17 (degraded from 7.79 at step 400)** — JEPA worsened during training. VTC dominated gradient flow through shared self-attention, reorganising representations in a way that degraded temporal-query alignment. The JEPA loss increasing while VTC improved is a direct signal of objective competition.
+
+### R2 — Stage 2 baseline results and analysis
+
+**Stage 2 training dynamics (baseline run):**
+
+| Step | Epoch | train loss | val loss | BLEU-1 | BLEU-4 | chrF |
+|------|-------|------------|----------|--------|--------|------|
+| 500  | 1.3   | 6.95       | 6.54     | 5.88   | 0.06   | 2.96 |
+| 1500 | 4     | 4.68       | 4.37     | 5.86   | 0.22   | 11.95 |
+| 2000 | 5.3   | 4.70       | 4.45     | 4.08   | **0.28** | 8.76 |
+| 3000 | 8     | 4.60       | **4.08** | 3.94   | 0.18   | 10.49 |
+
+**BLEU-4 peaked at step 2000 (epoch 5) and declined thereafter.** Val loss continued improving (new best 4.08 at step 3000), but this did not translate to better generation — training was stopped at epoch 8.
+
+**Why BLEU-4 plateaued at ~0.28:** Three compounding factors from Stage 1:
+
+1. **JEPA degraded → 28/32 query tokens carry weak signal.** The JEPA objective was the only training signal for the temporal queries. With JEPA final loss at 11.17 (above its step-400 value of 7.79), the temporal queries are not well-aligned to the text embedding space. In Stage 2, the mT5 encoder receives all 32 query tokens — but 28/32 (87.5%) are temporal queries with limited semantic content. The LM effectively works with 4 well-aligned tokens and 28 noisy ones.
+
+2. **VTC + VTM are both retrieval-quality losses on the same 4 summary tokens.** VTC aligns summary queries via cosine similarity; VTM adds a binary match/no-match classification using those same mean-pooled summary queries. Both losses push discriminative alignment for retrieval. Neither pushes the queries toward being useful for sequential token generation. With two discriminative losses and one degraded predictive loss, Stage 1 produced a retrieval-optimised Q-Former rather than a generation-optimised one.
+
+3. **VTG was non-autoregressive (A7).** The redesigned VTG predicts each token independently using `word_embeds + query_output.mean()` — a bag-of-words signal, not a causal one. This never shaped the query representations to encode ordered text structure that the Stage 2 autoregressive LM needs.
+
+**Additional factor:** Hard negative mining in VTM (T2, active from epoch 2) applied strong discriminative gradient to shared Q-Former self-attention exactly when JEPA was already struggling. This likely contributed to JEPA's continued degradation after epoch 2.
+
+**val/loss_lm vs BLEU divergence:** From step 1500 onward, the model over-optimised the teacher-forced token prediction objective while beam-search generation quality plateaued and declined. This is a known exposure-bias effect in seq2seq training — teacher-forced loss and generation BLEU can decouple when the model overfits the training token distribution.
+
+### R3 — Stage 2 Run 2 (flan-mT5-base, B14)
+**Status:** Starting  
+**Change:** Switched LM from `google/mt5-base` → `google/flan-mt5-base`  
+**Root cause of R2 failure (B14):** mT5-base's span-corruption pretraining hard-wired an unconditional prior: decoder `<pad>` → `<extra_id_0>`. This prior could not be overcome with 24K samples + LoRA because teacher-forced training never requires the model to generate the first real token autoregressively. Loss went from 17→4 (teacher-forcing worked) but every beam-search output started with `<extra_id_0>` followed by multilingual noise. Suppressing extra_id tokens at inference only revealed that the LoRA adapters had learned no real visual→text mapping — outputs were random Arabic/Chinese/Bengali/Russian characters from mT5's 100-language vocabulary.  
+**Why flan-mT5 fixes this:** Instruction-tuned on 1800+ NLP tasks including translation. Its decoder prior given `<pad>` is to generate English text, not span sentinels. Same architecture and vocab_size (250100), projection dim, and LoRA config — no other changes needed.  
+**Fix also retained:** `bad_words_ids` suppressing extra_id tokens in `beam_search.py` kept as insurance.
 
 ---
-*Last updated: 2026-05-31*
+
+## Observations / Ablation TODOs
+
+### O1 — JEPA-VTC gradient competition → primary ablation
+**Observation:** JEPA loss worsened from 7.79 → 11.17 while VTC dropped 3.47 → 0.995 during Stage 1. VTC and VTM together apply double discriminative pressure on the summary queries, crowding out JEPA's predictive signal to the temporal queries.  
+**Planned ablation:** Re-run Stage 1 with `vtc: 0.5, vtm: 0.5, jepa: 2.0`.  
+**Hypothesis:** JEPA converges below 7.0, temporal queries carry richer semantic signal, Stage 2 BLEU-4 improves from 0.28 baseline.  
+**Status:** Ready to run. Use `epochs: 12` (R0), `bleu_eval_batches: 5` in Stage 2.
+
+### O2 — Autoregressive VTG as an alternative Stage-1 objective
+**Observation:** Redesigned VTG (A7) is non-autoregressive and provides a bag-of-words generation signal. A proper autoregressive VTG (causal LM decoding from query tokens) would better shape query representations for Stage 2 generation.  
+**Constraint:** Requires reimplementing the text branch inside the Q-Former (removed in transformers ≥4.44, B7), or using a separate small causal LM head for Stage 1 VTG.  
+**Priority:** Lower than O1 — run O1 ablation first to isolate the JEPA weight effect.
+
+---
+*Last updated: 2026-06-01*

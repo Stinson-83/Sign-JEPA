@@ -63,7 +63,9 @@ class LMTokenizer:
         model_name: str = "google/mt5-base",
         max_length: int = 64,
     ):
-        self.tok = AutoTokenizer.from_pretrained(model_name)
+        # use_fast=False avoids SentencePiece→tiktoken conversion failures
+        # seen with cached mT5 snapshots (same fix applied to FrozenTextEncoder)
+        self.tok = AutoTokenizer.from_pretrained(model_name, use_fast=False)
         self.max_length = max_length
         self.pad_token_id = self.tok.pad_token_id
 

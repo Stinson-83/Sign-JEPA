@@ -18,7 +18,14 @@ import torch.nn as nn
 
 
 class ProjectionLayer(nn.Module):
-    """Token-wise linear/MLP projection connecting Q-Former to the LM."""
+    """Token-wise linear/MLP projection connecting Q-Former to the LM.
+
+    A LayerNorm is applied after the linear transform to keep the projected
+    tokens in the same activation scale that the frozen LM encoder expects.
+    Without this, a randomly initialised projection can push activations far
+    outside the LM's residual-stream distribution, causing loss > random
+    baseline in the first hundred steps of Stage-2 training.
+    """
 
     def __init__(self, input_dim: int, output_dim: int):
         super().__init__()
@@ -32,6 +39,7 @@ class ProjectionLayer(nn.Module):
                 nn.GELU(),
                 nn.Linear(mid, output_dim),
             )
+        self.norm = nn.LayerNorm(output_dim)
         self.input_dim = input_dim
         self.output_dim = output_dim
 
@@ -46,7 +54,7 @@ class ProjectionLayer(nn.Module):
         assert x.size(-1) == self.input_dim, (
             f"Expected last dim {self.input_dim}, got {x.size(-1)}"
         )
-        return self.proj(x)
+        return self.norm(self.proj(x))
 
     @classmethod
     def from_config(cls, cfg) -> "ProjectionLayer":

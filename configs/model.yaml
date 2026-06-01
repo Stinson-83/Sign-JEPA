@@ -7,9 +7,10 @@ model:
   vjepa_dim: 1024                              # input embedding dim (1024 or 1408)
 
   # Q-Former transformer architecture (all from scratch, no HF download)
-  qformer_num_layers: 12
-  qformer_num_heads: 12
-  qformer_intermediate_size: 3072
+  # Reduced for 30K dataset (T3): 6 layers / 8 heads / 1536 intermediate → 103M params
+  qformer_num_layers: 6
+  qformer_num_heads: 8
+  qformer_intermediate_size: 1536
   qformer_encoder_hidden_size: 1408            # cross-attn KV dim; vis_proj maps vjepa_dim → this
   qformer_cross_attn_freq: 2                   # add cross-attn every N layers
 
@@ -29,6 +30,11 @@ model:
     output_dim: 768                            # mT5-base hidden dim
 
   # ── Language model (Stage 2) ─────────────────────────────────────────────
-  lm_model_name: "google/mt5-base"
-  lm_use_lora: false                           # flip to true for LoRA fine-tuning
+  # flan-mT5-base: instruction-tuned, no span-corruption prior, strong English
+  # generation prior from 1800+ NLP tasks.  mt5-base failed because its
+  # unconditional prior (<pad> → <extra_id_0>) could not be overcome with
+  # 24K samples + LoRA (teacher-forced loss dropped but autoregressive
+  # generation always collapsed to span-filling mode).
+  lm_model_name: "google/flan-mt5-base"
+  lm_use_lora: true                            # LoRA on flan-mT5 q,v attention matrices
   lm_lora_rank: 16

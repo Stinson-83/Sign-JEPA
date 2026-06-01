@@ -76,6 +76,7 @@ class Stage2Trainer:
 
         self.global_step = 0
         self.best_val_loss = float("inf")
+        self.best_val_bleu4 = -1.0
 
     # ------------------------------------------------------------------ #
     #  Setup helpers                                                       #
@@ -83,28 +84,37 @@ class Stage2Trainer:
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
         """
-        Two learning-rate groups:
-          - Q-Former params  → qformer_lr  (small, it's already well-trained)
-          - Projection params → projection_lr (larger, freshly initialised)
-          - LoRA params follow projection_lr if present
+        Three learning-rate groups:
+          - Q-Former params   → qformer_lr   (small, already trained in Stage 1)
+          - Projection params → projection_lr (freshly initialised linear+norm)
+          - LoRA adapter params → lora_lr    (standard LoRA LR, ~10× higher than others)
+
+        LoRA adapters (lora_A / lora_B) start at/near zero and need a high LR to
+        warm up quickly. At projection_lr=1e-5 they barely move, leaving the frozen
+        decoder unable to handle visual tokens for many epochs.
         """
         opt_cfg = self.s2.optimizer
-        qformer_lr = getattr(self.s2, "qformer_lr", 1e-5)
-        projection_lr = getattr(self.s2, "projection_lr", 1e-4)
+        qformer_lr   = getattr(self.s2, "qformer_lr",   1e-5)
+        projection_lr = getattr(self.s2, "projection_lr", 1e-5)
+        lora_lr       = getattr(self.s2, "lora_lr",       1e-4)
 
         qformer_params = list(self.pipeline.qformer.parameters())
-        qformer_ids = {id(p) for p in qformer_params}
+        qformer_ids    = {id(p) for p in qformer_params}
 
-        other_trainable = [
-            p for p in self.pipeline.parameters()
-            if p.requires_grad and id(p) not in qformer_ids
-        ]
+        lora_params  = []
+        other_params = []
+        for name, p in self.pipeline.named_parameters():
+            if not p.requires_grad or id(p) in qformer_ids:
+                continue
+            if "lora_" in name:
+                lora_params.append(p)
+            else:
+                other_params.append(p)
 
         param_groups = [
-            {"params": [p for p in qformer_params if p.requires_grad],
-             "lr": qformer_lr},
-            {"params": other_trainable,
-             "lr": projection_lr},
+            {"params": [p for p in qformer_params if p.requires_grad], "lr": qformer_lr},
+            {"params": other_params,  "lr": projection_lr},
+            {"params": lora_params,   "lr": lora_lr},
         ]
         return torch.optim.AdamW(
             param_groups,
@@ -198,8 +208,9 @@ class Stage2Trainer:
             # ── logging ─────────────────────────────────────────────────
             if self.global_step % self.s2.log_every == 0:
                 lrs = self.scheduler.get_last_lr()
-                log_dict["lr_qformer"] = lrs[0]
+                log_dict["lr_qformer"]    = lrs[0]
                 log_dict["lr_projection"] = lrs[1] if len(lrs) > 1 else lrs[0]
+                log_dict["lr_lora"]       = lrs[2] if len(lrs) > 2 else lrs[0]
                 self.logger.log(log_dict, step=self.global_step)
 
             # ── eval & checkpoint ────────────────────────────────────────
@@ -217,10 +228,21 @@ class Stage2Trainer:
                 if val_loss < self.best_val_loss:
                     self.best_val_loss = val_loss
                     self.pipeline.save_checkpoint(
-                        str(save_dir / "best.pt"), epoch=epoch
+                        str(save_dir / "best_loss.pt"), epoch=epoch
                     )
                     self.logger.info(
                         f"  ↳ new best val LM loss: {val_loss:.4f} (step {self.global_step})"
+                    )
+
+                # Track best BLEU-4 separately — val loss and BLEU can diverge
+                val_bleu4 = val_metrics.get("val/bleu4", -1.0)
+                if val_bleu4 > self.best_val_bleu4:
+                    self.best_val_bleu4 = val_bleu4
+                    self.pipeline.save_checkpoint(
+                        str(save_dir / "best.pt"), epoch=epoch
+                    )
+                    self.logger.info(
+                        f"  ↳ new best val BLEU-4: {val_bleu4:.4f} (step {self.global_step})"
                     )
 
     # ------------------------------------------------------------------ #

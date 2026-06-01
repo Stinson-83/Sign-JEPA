@@ -65,7 +65,7 @@ class Logger:
         for k, v in metrics.items():
             if isinstance(v, float):
                 # LR is tiny (e.g. 1e-5) — use scientific notation so it never shows as 0.0000
-                fmt = f"{k}={v:.2e}" if k == "lr" else f"{k}={v:.4f}"
+                fmt = f"{k}={v:.2e}" if "lr" in k else f"{k}={v:.4f}"
             else:
                 fmt = f"{k}={v}"
             parts.append(fmt)

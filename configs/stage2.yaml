@@ -6,7 +6,8 @@ stage2:
   # Whether to keep training the Q-Former or freeze it
   qformer_trainable: true
   qformer_lr: 1.0e-5                      # smaller than Stage 1 since it's already trained
-  projection_lr: 1.0e-4                   # newly added, train faster
+  projection_lr: 1.0e-5                   # linear + LayerNorm bridge
+  lora_lr: 1.0e-4                         # standard LoRA LR; adapters start at zero and need fast warmup
   
   # Optionally retain the JEPA loss as auxiliary regularization
   # Disabled: the LM loss already provides stronger token-level supervision
@@ -21,8 +22,8 @@ stage2:
   
   schedule:
     name: "cosine_with_warmup"
-    warmup_steps: 500
-    total_steps: 30000
+    warmup_steps: 200                          # ~0.5 epoch of warmup
+    total_steps: 6000                          # 15 epochs × ~400 optimizer steps (B=32, accum=2)
   
   # Generation settings (eval-time)
   generation:
@@ -39,4 +40,4 @@ stage2:
   eval_every: 500
   save_dir: "checkpoints/stage2"
   wandb_project: "sign-translation"
-  wandb_run_name: "stage2_mt5_base"
+  wandb_run_name: "stage2_flanmt5_base"

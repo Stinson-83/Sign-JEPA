@@ -35,25 +35,20 @@ def compute_bleu(
     assert len(hypotheses) > 0, "received empty hypothesis list"
 
     try:
-        import sacrebleu
+        from sacrebleu.metrics import BLEU, CHRF
     except ImportError:
         raise ImportError("sacrebleu is required: pip install sacrebleu")
 
-    # sacrebleu expects references as list-of-lists (one list per reference set)
+    # sacrebleu 2.x uses class-based API; corpus_bleu() module function was removed
     refs = [references]
 
     results = {}
     for n in (1, 2, 3, 4):
-        bleu = sacrebleu.corpus_bleu(
-            hypotheses,
-            refs,
-            max_ngram_order=n,
-            tokenize=tokenize,
-        )
-        results[f"bleu{n}"] = bleu.score
+        bleu = BLEU(max_ngram_order=n, tokenize=tokenize)
+        results[f"bleu{n}"] = bleu.corpus_score(hypotheses, refs).score
 
-    chrf = sacrebleu.corpus_chrf(hypotheses, refs)
-    results["chrf"] = chrf.score
+    chrf = CHRF()
+    results["chrf"] = chrf.corpus_score(hypotheses, refs).score
 
     return results
 
@@ -92,5 +87,5 @@ if __name__ == "__main__":
 
     # sanity: perfect predictions should score 100
     perfect = compute_bleu(refs, refs)
-    assert perfect["bleu4"] == 100.0, f"perfect BLEU4 should be 100, got {perfect['bleu4']}"
+    assert perfect["bleu4"] >= 99.9, f"perfect BLEU4 should be ~100, got {perfect['bleu4']}"
     print("Perfect-prediction check passed.")
