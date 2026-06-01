@@ -4,8 +4,11 @@ Dataset for sign-language translation.
 
 Reads a split CSV mapping embedding IDs to text, loads the corresponding
 precomputed V-JEPA2.1 embedding tensor, and returns (embedding, text) pairs.
-Text embeddings are NOT cached here — the frozen text encoder runs at
-training time inside the loop.
+
+Optional: pass text_embed_path to a precomputed cache file produced by
+scripts/precompute_text_embeddings.py.  When provided, each batch will
+contain a "text_embed" key so the FrozenTextEncoder can be skipped entirely
+during Stage-1 training, saving ~50ms/batch.
 """
 
 from pathlib import Path
@@ -27,6 +30,7 @@ class SignTranslationDataset(Dataset):
         csv_path: str | None = None,
         max_seq_len: int | None = None,
         embedding_ext: str = ".pt",
+        text_embed_path: str | None = None,  # precomputed text embeddings cache
     ):
         self.root = Path(root)
         # If embeddings_dir is an absolute path, pathlib will ignore self.root
@@ -35,6 +39,16 @@ class SignTranslationDataset(Dataset):
         self.text_column = text_column
         self.max_seq_len = max_seq_len
         self.embedding_ext = embedding_ext
+
+        # Optional precomputed text embeddings {sample_id: tensor [D]}
+        self._text_embed_cache: dict | None = None
+        if text_embed_path is not None:
+            cache_path = Path(text_embed_path)
+            if cache_path.exists():
+                self._text_embed_cache = torch.load(cache_path, map_location="cpu")
+                print(f"[{split}] loaded text embed cache: {len(self._text_embed_cache)} entries")
+            else:
+                print(f"[{split}] WARNING: text_embed_path not found: {cache_path} — running encoder live")
 
         if csv_path is not None:
             resolved_csv_path = self.root / csv_path
@@ -99,11 +113,16 @@ class SignTranslationDataset(Dataset):
         if self.max_seq_len is not None and s_v.size(0) > self.max_seq_len:
             s_v = s_v[: self.max_seq_len]           # truncate very long videos
 
-        return {
+        item = {
             "s_v": s_v,                              # [N, 1408] float32
             "text": text,                            # raw string for the tokenizer / text encoder
             "sample_id": str(emb_id),
         }
+        if self._text_embed_cache is not None:
+            sid = str(emb_id)
+            if sid in self._text_embed_cache:
+                item["text_embed"] = self._text_embed_cache[sid]  # [D] float32
+        return item
 
     @classmethod
     def from_config(cls, cfg, split: str) -> "SignTranslationDataset":
@@ -119,6 +138,7 @@ class SignTranslationDataset(Dataset):
             embeddings_dir=cfg.data.embeddings_dir,
             csv_path=csv_path,
             max_seq_len=getattr(cfg.data, "max_seq_len", None),
+            text_embed_path=getattr(cfg.data, "text_embed_cache", None),
         )
 
 

@@ -67,6 +67,8 @@ def beam_search_decode(
         max_new_tokens=max_new_tokens,
         early_stopping=True,
         bad_words_ids=bad_words_ids,
+        no_repeat_ngram_size=3,
+        repetition_penalty=1.3,
     )
 
     # 4. Decode token IDs → strings

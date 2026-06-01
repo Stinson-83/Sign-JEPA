@@ -241,12 +241,71 @@ vtc: 1.0, vtm: 1.0, vtg: 1.0, jepa: 1.0
 
 **val/loss_lm vs BLEU divergence:** From step 1500 onward, the model over-optimised the teacher-forced token prediction objective while beam-search generation quality plateaued and declined. This is a known exposure-bias effect in seq2seq training — teacher-forced loss and generation BLEU can decouple when the model overfits the training token distribution.
 
-### R3 — Stage 2 Run 2 (flan-mT5-base, B14)
-**Status:** Starting  
-**Change:** Switched LM from `google/mt5-base` → `google/flan-mt5-base`  
+### R3 — Stage 2 Run 2 (flan-t5-base)
+**Status:** Complete  
+**Change:** Switched LM from `google/mt5-base` → `google/flan-t5-base` (flan-mT5 not publicly available; flan-T5 is better anyway — English-only, no multilingual noise)  
 **Root cause of R2 failure (B14):** mT5-base's span-corruption pretraining hard-wired an unconditional prior: decoder `<pad>` → `<extra_id_0>`. This prior could not be overcome with 24K samples + LoRA because teacher-forced training never requires the model to generate the first real token autoregressively. Loss went from 17→4 (teacher-forcing worked) but every beam-search output started with `<extra_id_0>` followed by multilingual noise. Suppressing extra_id tokens at inference only revealed that the LoRA adapters had learned no real visual→text mapping — outputs were random Arabic/Chinese/Bengali/Russian characters from mT5's 100-language vocabulary.  
-**Why flan-mT5 fixes this:** Instruction-tuned on 1800+ NLP tasks including translation. Its decoder prior given `<pad>` is to generate English text, not span sentinels. Same architecture and vocab_size (250100), projection dim, and LoRA config — no other changes needed.  
-**Fix also retained:** `bad_words_ids` suppressing extra_id tokens in `beam_search.py` kept as insurance.
+**Why flan-t5 fixes this:** Instruction-tuned on 1800+ NLP tasks including translation. Its decoder prior given `<pad>` is to generate English text. English-only — no multilingual noise. Same d_model=768, same LoRA config.  
+**Training result:** val/loss_lm=3.67 (vs mT5's best 4.08), train loss=3.85, 15 epochs.  
+**Test results (best.pt, epoch 14):**
+
+| Decoding | BLEU-1 | BLEU-4 | chrF |
+|---|---|---|---|
+| beam=4 | 1.25 | 0.01 | 4.66 |
+| beam=4 + no_repeat_ngram=3 + rep_penalty=1.3 | **3.13** | **0.04** | **9.12** |
+
+**Inference fixes retained:** `bad_words_ids` (sentinel suppression) + `no_repeat_ngram_size=3` + `repetition_penalty=1.3` in `beam_search.py`.  
+**Qualitative observation:** Model generates real English for some inputs (e.g. topically correct sentence fragments about referenced entities). Subword artifacts (`a n who ? where ?`) appear on low-confidence predictions — T5 SentencePiece boundaries bleeding through.  
+**Bottleneck identified:** Stage 1 Q-Former quality. Temporal queries carry weak signal (JEPA degraded in Stage 1). Fixing Stage 1 is the primary lever for BLEU improvement.
+
+---
+
+### D1 — JEPA-only diagnostic run (5 epochs, vtc=vtm=vtg=0, jepa=1.0)
+**Purpose:** Fast check (before committing to a 12-epoch O1 run) of whether the
+JEPA objective can converge cleanly in isolation, i.e. whether gradient
+competition is the sole cause of JEPA's degradation.  
+**Result:** JEPA loss stayed noisy (oscillating ~6.6–12.8 within the same epoch);
+val/loss plateaued at 9.57 across three consecutive evals (steps 500/1000/1500)
+with no downward trend. **Did not converge cleanly even without competition.**  
+**Conclusion:** Competition was *not* the whole story (rejects the simple form of
+O1's hypothesis). Combined with the code review (D2), the real culprits were the
+JEPA *target quality* (A8 — bag-of-words embedding table) and the predictor only
+pooling summary queries (so JEPA never trained the temporal queries at all).
+
+### D2 — Pre-O1 codebase review: two structural bugs found
+Found while auditing the pipeline before the real Stage-1 rerun:
+
+1. **Predictor pooled only summary queries (critical).** `model.yaml` had
+   `predictor_pool_source: "summary"`, so `JEPAPredictor._select` returned only
+   the 4 summary queries. JEPA gradient therefore never reached the 28 temporal
+   queries — doubling the JEPA weight would have done nothing for them. This also
+   corrects the earlier claim (in R2's analysis) that "JEPA was the only training
+   signal for the temporal queries": with summary pooling it was *no* direct
+   signal. **Fix:** `predictor_pool_source: "all"`.
+2. **MSE loss unsuited to contextual targets.** With the text encoder upgraded to
+   full flan-t5 contextual embeddings (A11), the raw target magnitudes are large
+   and variable, making MSE scale-dominated and noisy. **Fix:**
+   `jepa.loss_type: "cosine"` (scale-invariant; consistent with VTC's normalized
+   text embeddings).
+
+### A11 — Text encoder upgraded to full contextual encoder (flan-t5-base)
+**Decision:** `FrozenTextEncoder` now loads the full `T5EncoderModel`
+(flan-t5-base) and mean-pools `last_hidden_state`, instead of the old mT5 shared
+embedding-table lookup (A8).  
+**Reason:** (a) JEPA targets are now context-sensitive, not bag-of-words —
+encoding word order and sentence semantics. (b) The target space now matches the
+Stage-2 generation model (flan-t5-base), so Stage 1 trains the Q-Former toward
+exactly the representation space Stage 2's projection must hit. This end-to-end
+alignment was impossible when the JEPA target was mT5 while generation was flan-t5.  
+**Efficiency:** Targets are precomputed once via
+`scripts/precompute_text_embeddings.py` → `data/text_embeddings.pt`
+({sample_id: [768]}). `SignTranslationDataset` loads the cache (`text_embed_cache`
+in data.yaml) and injects `text_embed` per item; `collate_fn` stacks it; the
+Stage-1 pipeline uses `batch["text_embed"]` and skips the live encoder. The full
+encoder is never run during training.  
+**MUST VERIFY before training:** the cache must have been built with the *updated*
+`text_encoder.py` + `flan-t5-base` (the first precompute attempt loaded mt5-base
+and crashed). Both produce 768-dim vectors, so a stale cache fails silently.
 
 ---
 
@@ -254,9 +313,15 @@ vtc: 1.0, vtm: 1.0, vtg: 1.0, jepa: 1.0
 
 ### O1 — JEPA-VTC gradient competition → primary ablation
 **Observation:** JEPA loss worsened from 7.79 → 11.17 while VTC dropped 3.47 → 0.995 during Stage 1. VTC and VTM together apply double discriminative pressure on the summary queries, crowding out JEPA's predictive signal to the temporal queries.  
-**Planned ablation:** Re-run Stage 1 with `vtc: 0.5, vtm: 0.5, jepa: 2.0`.  
-**Hypothesis:** JEPA converges below 7.0, temporal queries carry richer semantic signal, Stage 2 BLEU-4 improves from 0.28 baseline.  
-**Status:** Ready to run. Use `epochs: 12` (R0), `bleu_eval_batches: 5` in Stage 2.
+**Planned ablation:** Re-run Stage 1 with `vtc: 0.5, vtm: 0.5, jepa: 2.0, vtg: 1.0`.  
+**Hypothesis:** JEPA converges, temporal queries carry richer semantic signal, Stage 2 BLEU-4 improves over the flan-t5 baseline (BLEU-1 3.13 / BLEU-4 0.04).  
+**Revised after D1/D2:** The reweighting alone is *not* expected to be sufficient —
+the diagnostic (D1) showed JEPA doesn't converge cleanly even in isolation. The
+O1 rerun is now bundled with three structural fixes that are the actual levers:
+predictor `pool_source: "all"` (D2.1), `jepa.loss_type: "cosine"` (D2.2), and the
+contextual flan-t5 JEPA targets (A11). The loss reweighting rides along on top.  
+**Status:** Configured (`stage1.yaml`: jepa=2.0/vtc=0.5/vtm=0.5/vtg=1.0, epochs=12,
+cosine). Pending the cache-provenance verification noted in A11.
 
 ### O2 — Autoregressive VTG as an alternative Stage-1 objective
 **Observation:** Redesigned VTG (A7) is non-autoregressive and provides a bag-of-words generation signal. A proper autoregressive VTG (causal LM decoding from query tokens) would better shape query representations for Stage 2 generation.  
@@ -264,4 +329,4 @@ vtc: 1.0, vtm: 1.0, vtg: 1.0, jepa: 1.0
 **Priority:** Lower than O1 — run O1 ablation first to isolate the JEPA weight effect.
 
 ---
-*Last updated: 2026-06-01*
+*Last updated: 2026-06-02*

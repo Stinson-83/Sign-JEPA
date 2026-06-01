@@ -17,7 +17,10 @@ model:
   # ── Predictor ψ (JEPA head) ─────────────────────────────────────────────
   predictor_hidden_dim: 1536
   predictor_layers: 2
-  predictor_pool_source: "summary"             # "summary" | "all"
+  # "all" so JEPA gradient reaches ALL 32 queries (incl. the 28 temporal ones).
+  # With "summary" the predictor only pooled the 4 summary queries, so JEPA
+  # never directly trained the temporal queries — defeating the O1 ablation.
+  predictor_pool_source: "all"                 # "summary" | "all"
   predictor_pool_type: "mean"                  # "mean"    | "attention"
 
   # ── Text encoder f_T (frozen, produces JEPA targets) ────────────────────
@@ -30,11 +33,11 @@ model:
     output_dim: 768                            # mT5-base hidden dim
 
   # ── Language model (Stage 2) ─────────────────────────────────────────────
-  # flan-mT5-base: instruction-tuned, no span-corruption prior, strong English
-  # generation prior from 1800+ NLP tasks.  mt5-base failed because its
-  # unconditional prior (<pad> → <extra_id_0>) could not be overcome with
-  # 24K samples + LoRA (teacher-forced loss dropped but autoregressive
-  # generation always collapsed to span-filling mode).
-  lm_model_name: "google/flan-mt5-base"
-  lm_use_lora: true                            # LoRA on flan-mT5 q,v attention matrices
+  # flan-t5-base: English T5 instruction-tuned on FLAN (~1800 NLP tasks).
+  # Better than mT5/flan-mT5 for English-only output: no multilingual noise,
+  # no span-corruption prior, strong English generation prior.
+  # mt5-base failed: unconditional prior (<pad>→<extra_id_0>) could not be
+  # overcome with 24K samples + LoRA; generation always collapsed to span-fill.
+  lm_model_name: "google/flan-t5-base"
+  lm_use_lora: true                            # LoRA on flan-t5 q,v attention matrices
   lm_lora_rank: 16

@@ -1,11 +1,12 @@
 # configs/stage1.yaml
 stage1:
-  # Loss weights — your headline ablation lives here
+  # Loss weights — O1 ablation: JEPA doubled, VTC/VTM halved, VTG unchanged
+  # Goal: JEPA dominates so temporal queries get proper alignment signal
   loss_weights:
-    vtc: 1.0
-    vtm: 1.0
+    vtc: 0.5
+    vtm: 0.5
     vtg: 1.0
-    jepa: 1.0                             # set to 0.0 for the BLIP-2-only ablation
+    jepa: 2.0
   
   # VTC-specific
   vtc:
@@ -18,8 +19,11 @@ stage1:
     hard_neg_start_epoch: 2               # ease in: random-only for first 2 epochs
   
   # JEPA-specific
+  # cosine (not mse): flan-t5 contextual targets have large/variable magnitude,
+  # so raw MSE is scale-dominated and noisy. Cosine is scale-invariant and
+  # matches how VTC treats the same (normalized) text embeddings.
   jepa:
-    loss_type: "mse"                      # or "cosine"
+    loss_type: "cosine"                   # or "mse"
   
   # Optimizer
   optimizer:
@@ -29,15 +33,15 @@ stage1:
     betas: [0.9, 0.98]
   
   # LR schedule
-  # total_steps = epochs × steps_per_epoch  (20 × 750 = 15000)
+  # total_steps = epochs × steps_per_epoch  (12 × 750 = 9000)
   # warmup = ~2 epochs worth of steps
   schedule:
     name: "cosine_with_warmup"
     warmup_steps: 300
-    total_steps: 15000
-  
+    total_steps: 9000
+
   # Training loop
-  epochs: 20
+  epochs: 12
   grad_accum_steps: 1
   grad_clip_norm: 1.0
   mixed_precision: "bf16"                 # or "fp16" or "no"
@@ -45,6 +49,6 @@ stage1:
   # Logging / checkpointing
   log_every: 50
   eval_every: 500
-  save_dir: "checkpoints/stage1"
+  save_dir: "checkpoints/stage1_o1"
   wandb_project: "sign-translation"
-  wandb_run_name: "stage1_full"
+  wandb_run_name: "stage1_o1_jepa2"

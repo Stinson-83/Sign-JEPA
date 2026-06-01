@@ -27,13 +27,19 @@ def collate_fn(batch: list[dict]) -> dict:
     max_len = s_v_padded.size(1)
     mask = torch.arange(max_len)[None, :] < lengths[:, None]
 
-    return {
+    out = {
         "s_v": s_v_padded,                                  # [B, N_max, 1408] float32
         "mask": mask,                                       # [B, N_max] bool, True = real
         "lengths": lengths,                                 # [B] original lengths (debug/logging)
         "text": [item["text"] for item in batch],           # list[str], length B
         "sample_id": [item["sample_id"] for item in batch], # list[str], length B
     }
+
+    # Stack precomputed text embeddings when available (Stage 1 JEPA targets)
+    if "text_embed" in batch[0]:
+        out["text_embed"] = torch.stack([item["text_embed"] for item in batch])  # [B, D]
+
+    return out
 
 
 if __name__ == "__main__":

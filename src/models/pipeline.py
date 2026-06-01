@@ -168,7 +168,12 @@ class SignLanguageStage1Pipeline(nn.Module):
         device = s_v.device
 
         # ── shared computations ─────────────────────────────────────
-        text_embeds = self.text_encoder(text)["target_embedding"]  # [B, D]
+        # Use precomputed embeddings when available (loaded by dataset from
+        # text_embed_cache), otherwise run the full encoder live.
+        if "text_embed" in batch:
+            text_embeds = batch["text_embed"].to(device)    # [B, D]
+        else:
+            text_embeds = self.text_encoder(text)["target_embedding"]  # [B, D]
         tok = self.tokenize(text, device)
 
         qf_vis = self.qformer(s_v, mask)                   # vision-only
@@ -298,9 +303,9 @@ class SignLanguageStage2Pipeline(nn.Module):
         # Projection π (trainable, freshly initialised)
         self.projection = ProjectionLayer.from_config(cfg)
 
-        # Language model
-        from transformers import MT5ForConditionalGeneration
-        self.lm = MT5ForConditionalGeneration.from_pretrained(lm_name)
+        # Language model — AutoModelForSeq2SeqLM handles both T5 and mT5
+        from transformers import AutoModelForSeq2SeqLM
+        self.lm = AutoModelForSeq2SeqLM.from_pretrained(lm_name)
         self._lora_enabled = use_lora
         if use_lora:
             self.lm = self._apply_lora(self.lm, lora_rank)
