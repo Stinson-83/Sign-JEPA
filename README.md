@@ -19,14 +19,14 @@ The hypothesis here: **the bottleneck is cross-modal alignment, not the visual e
 │                          DATA FLOW                                   │
 │                                                                      │
 │  .pt file on disk                                                    │
-│  [N_clips, 1024]            ← V-JEPA2.1 clip embeddings             │
+│  [N_clips, 1408]            ← V-JEPA2.1 clip embeddings             │
 │         │                                                            │
 │         │  collate_fn (pad to batch max + build mask)                │
 │         ▼                                                            │
-│  [B, N_max, 1024]  +  mask [B, N_max]                               │
+│  [B, N_max, 1408]  +  mask [B, N_max]                               │
 │         │                                                            │
-│         │  temporal_pos_embed added (in 1024-dim space)              │
-│         │  vis_proj: Linear(1024 → 1408, no bias)                   │
+│         │  temporal_pos_embed added (in 1408-dim space)              │
+│         │  vis_proj: Linear(1408 → 1408) or Identity()              │
 │         ▼                                                            │
 │  SignLanguageVideoQFormer  (32 learned query tokens)                 │
 │    ├── 28 temporal queries  ┐  cross-attend into projected clips     │
@@ -57,7 +57,7 @@ The hypothesis here: **the bottleneck is cross-modal alignment, not the visual e
 
 | Module | Trainable | Description |
 |--------|-----------|-------------|
-| `SignLanguageVideoQFormer` | ✅ Stage 1 + 2 | From-scratch Q-Former (6 layers, 8 heads, 1536 intermediate). Includes `vis_proj` to map `vjepa_dim` → `encoder_hidden_size` and temporal MoE FFN experts. 28 temporal + 4 summary queries cross-attend into clip sequence. |
+| `SignLanguageVideoQFormer` | ✅ Stage 1 + 2 | From-scratch Q-Former (6 layers, 8 heads, 1536 intermediate). Includes `vis_proj` (Identity when `vjepa_dim == encoder_hidden_size`, else learned linear) and temporal MoE FFN experts. 28 temporal + 4 summary queries cross-attend into clip sequence. |
 | `JEPAPredictor` ψ | ✅ Stage 1 only | MLP mapping Q-Former queries (all 32, via `pool_source: "all"`) → text embedding space for the JEPA cosine loss. |
 | `vtm_head` | ✅ Stage 1 only | Linear(2×768 → 2). Classifies concatenated `[video_embed; text_embed]` as matched/mismatched. |
 | `word_embeddings` | ✅ Stage 1 only | Fresh `nn.Embedding(vocab, 768)` trained from scratch. Used by VTG to look up text token embeddings. |
@@ -160,7 +160,7 @@ sign-translation/
 │   └── eval_translation.py             # Evaluation entry point
 │
 ├── data/
-│   ├── embeddings/        # pooled .pt files [N_clips, 1024]
+│   ├── embeddings/        # pooled .pt files [N_clips, 1408]
 │   ├── text_embeddings.pt # precomputed flan-t5 text embeddings {uid: [768]}
 │   ├── train.csv          # columns: uid, text
 │   ├── val.csv
@@ -348,7 +348,7 @@ lora_lr: 1.0e-4         # LoRA adapters start at zero, need fast warmup
 jepa_aux_weight: 0.0    # JEPA aux disabled in Stage 2 (LM loss is stronger)
 
 generation:
-  beam_width: 4
+  beam_width: 1            # greedy — beam length_penalty broken with inputs_embeds (B14)
   length_penalty: 0.6
   max_new_tokens: 64
 
@@ -424,10 +424,10 @@ All hyperparameters live in `configs/`. Never hard-coded in Python.
 
 | File | Controls |
 |------|---------| 
-| `data.yaml` | CSV paths, embedding dir, `embedding_dim` (1024), batch size, max sequence length, spatial pool type, `text_embed_cache` path |
-| `model.yaml` | Q-Former architecture (`vjepa_dim: 1024`, 6 layers, 8 heads, `encoder_hidden_size: 1408`, cross-attn freq), predictor (`pool_source: "all"`, cosine loss), text encoder, projection dims, flan-t5-base + LoRA settings |
+| `data.yaml` | CSV paths, embedding dir, `embedding_dim` (1408), batch size, max sequence length, spatial pool type, `text_embed_cache` path |
+| `model.yaml` | Q-Former architecture (`vjepa_dim: 1408`, 6 layers, 8 heads, `encoder_hidden_size: 1408`, cross-attn freq), predictor (`pool_source: "all"`, cosine loss), text encoder, projection dims, flan-t5-base + LoRA settings |
 | `stage1.yaml` | Loss weights (O1: vtc=0.5, vtm=0.5, vtg=1.0, jepa=2.0), VTC temperature, VTM hard negative settings, optimizer, LR schedule (300 warmup / 9K total), logging |
-| `stage2.yaml` | Stage-1 checkpoint path, 3 LR groups (qformer/projection/lora), JEPA aux weight, generation settings (beam=4), logging |
+| `stage2.yaml` | Stage-1 checkpoint path, 3 LR groups (qformer/projection/lora), JEPA aux weight, generation settings (greedy), logging |
 
 ---
 
@@ -443,7 +443,7 @@ The Q-Former is built **from scratch** using `Blip2QFormerConfig` with custom pa
 | `intermediate_size` | 1536 | FFN hidden dim |
 | `encoder_hidden_size` | 1408 | Cross-attention KV dim; `vis_proj` maps `vjepa_dim` → this |
 | `cross_attention_frequency` | 2 | Cross-attn every other layer |
-| `vjepa_dim` | 1024 | Input embedding dim; `vis_proj = Linear(1024, 1408)` bridges the gap |
+| `vjepa_dim` | 1408 | V-JEPA2.1 ViT-Giant native dim; `vis_proj` is `Identity()` when equal to `encoder_hidden_size` |
 | Total queries | 32 | 28 temporal + 4 summary, with MoE routing |
 
 **Initialisation options:**
@@ -504,7 +504,7 @@ loss_weights:
 
 ## Experiment Results
 
-### Stage 1 — Baseline (equal weights, 20 epochs)
+### Stage 1 — Baseline (equal weights, 20 epochs, 1024-dim)
 
 | Loss | Final | Random baseline | Notes |
 |------|-------|----------------|-------|
@@ -520,9 +520,22 @@ Best checkpoint at epoch 11/20. JEPA degradation was the primary bottleneck for 
 | Run | LM | BLEU-1 | BLEU-4 | chrF | Notes |
 |-----|-----|--------|--------|------|-------|
 | mT5-base | mt5-base | — | 0.28 | 11.95 | BLEU peaked at step 2000; outputs were `<extra_id_0>` + multilingual noise |
-| flan-t5-base | flan-t5-base | **3.13** | **0.04** | **9.12** | With no_repeat_ngram=3 + rep_penalty=1.3. Real English output. |
+| flan-t5-base | flan-t5-base | 3.13 | 0.04 | 9.12 | With no_repeat_ngram=3 + rep_penalty=1.3. Real English output. |
 
-Current bottleneck: Stage 1 Q-Former quality (temporal queries carry weak signal). The O1 ablation + structural fixes (A11, D2) are designed to address this.
+### O1 Ablation — Structural fixes + loss reweighting
+
+Three structural fixes bundled with O1 loss reweighting (`vtc: 0.5, vtm: 0.5, vtg: 1.0, jepa: 2.0`):
+1. **Predictor pools all 32 queries** (`pool_source: "all"`) — JEPA gradient now reaches temporal queries
+2. **Cosine JEPA loss** — scale-invariant; matches contextual target space
+3. **Full flan-t5-base contextual JEPA targets** — context-sensitive, matches Stage-2 LM
+
+| Run | JEPA (Stage 1) | BLEU-1 | BLEU-4 | chrF | Notes |
+|-----|----------------|--------|--------|------|-------|
+| O1a (mt5 targets, beam=4) | 0.227 | 3.28 | 0.03 | **12.99** | First meaningful JEPA convergence; Cyrillic artifacts from target mismatch |
+| O1b (flan-t5 targets, greedy) | 0.361 | 3.31 | **0.06** | 9.52 | Best BLEU-4; no Cyrillic; some `.` collapses |
+| O1c (1408-dim, in progress) | — | — | — | — | Native ViT-Giant dim; eliminates 1024→1408 upsampling bottleneck |
+
+Current focus: **O1c** — full pipeline with 1408-dim V-JEPA2.1 ViT-Giant embeddings. All structural fixes in place. See `EXPERIMENT_LOG.md` for detailed training dynamics.
 
 ---
 

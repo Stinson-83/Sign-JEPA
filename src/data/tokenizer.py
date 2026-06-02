@@ -60,7 +60,7 @@ class LMTokenizer:
 
     def __init__(
         self,
-        model_name: str = "google/mt5-base",
+        model_name: str = "google/flan-t5-base",
         max_length: int = 64,
     ):
         # use_fast=False avoids SentencePiece→tiktoken conversion failures

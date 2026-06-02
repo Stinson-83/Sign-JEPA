@@ -4,7 +4,7 @@ model:
   query_dim: 768                               # Q-Former hidden dim
   num_t_queries: 28                            # temporal query tokens
   num_sm_queries: 4                            # summary query tokens (total = 32)
-  vjepa_dim: 1024                              # input embedding dim (1024 or 1408)
+  vjepa_dim: 1408                              # V-JEPA2.1 ViT-Giant output dim (after spatial pooling)
 
   # Q-Former transformer architecture (all from scratch, no HF download)
   # Reduced for 30K dataset (T3): 6 layers / 8 heads / 1536 intermediate → 103M params
@@ -24,13 +24,15 @@ model:
   predictor_pool_type: "mean"                  # "mean"    | "attention"
 
   # ── Text encoder f_T (frozen, produces JEPA targets) ────────────────────
-  text_encoder_name: "google/mt5-base"
+  # flan-t5-base: target space matches the Stage-2 LM so Q-Former is trained
+  # toward the same representation space it must bridge to in Stage 2.
+  text_encoder_name: "google/flan-t5-base"
   text_embed_dim: 768
 
   # ── Projection π (Q-Former → LM bridge, Stage 2) ────────────────────────
   projection:
     input_dim: 768                             # Q-Former output dim
-    output_dim: 768                            # mT5-base hidden dim
+    output_dim: 768                            # flan-t5-base d_model
 
   # ── Language model (Stage 2) ─────────────────────────────────────────────
   # flan-t5-base: English T5 instruction-tuned on FLAN (~1800 NLP tasks).

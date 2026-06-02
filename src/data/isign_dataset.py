@@ -94,9 +94,11 @@ class SignTranslationDataset(Dataset):
         x = x.float()
         if x.dim() == 1:                  # a single clip vector → [1, D]
             x = x.unsqueeze(0)
+        if x.dim() == 3:                  # [N_clips, N_patches, D] → pool spatial dim
+            x = x.mean(dim=1)             # → [N_clips, D]
         if x.dim() != 2:
             raise ValueError(
-                f"Expected embedding of shape [N, D], got {tuple(x.shape)} for {path}"
+                f"Expected embedding of shape [N, D] or [N, P, D], got {tuple(x.shape)} for {path}"
             )
         return x
 

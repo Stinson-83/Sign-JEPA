@@ -59,17 +59,21 @@ def beam_search_decode(
     vocab_size = len(tok)
     bad_words_ids = [[vocab_size - 1 - i] for i in range(100)]
 
-    output_ids = pipeline.lm.generate(
+    generate_kwargs = dict(
         inputs_embeds=lm_inputs,
         attention_mask=encoder_attn_mask,
         num_beams=beam_width,
-        length_penalty=length_penalty,
         max_new_tokens=max_new_tokens,
-        early_stopping=True,
         bad_words_ids=bad_words_ids,
         no_repeat_ngram_size=3,
         repetition_penalty=1.3,
     )
+    # length_penalty and early_stopping are ignored in newer transformers when
+    # using inputs_embeds; only add them for beam search where they're valid.
+    if beam_width > 1:
+        generate_kwargs["length_penalty"] = length_penalty
+
+    output_ids = pipeline.lm.generate(**generate_kwargs)
 
     # 4. Decode token IDs → strings
     decoded = pipeline.lm_tokenizer.tok.batch_decode(

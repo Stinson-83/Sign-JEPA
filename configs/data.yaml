@@ -10,7 +10,7 @@ data:
   id_column: "uid"
   text_column: "text"
 
-  embedding_dim: 1024                   # V-JEPA2.1 ViT-Giant output dim
+  embedding_dim: 1408                   # V-JEPA2.1 ViT-Giant output dim (after spatial pooling over 4608 patches)
   max_seq_len: 80                       # truncate videos longer than this (clip-level)
 
   # Spatial pooling — applied by precompute_spatial_pooling.py to reduce

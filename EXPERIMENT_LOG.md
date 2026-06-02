@@ -181,17 +181,18 @@ vtc: 1.0, vtm: 1.0, vtg: 1.0, jepa: 1.0
 
 ## Datasets
 
-### D1 — iSign dataset (1024-dim embeddings)
+### DS1 — iSign dataset (1024-dim embeddings)
 - ~30,000 video-text pairs; train: ~24K, val: ~3K
 - V-JEPA embeddings: `[N_clips, 1024]` (already spatially pooled)
-- Used for initial training runs with `vjepa_dim: 1024`
+- Used for all runs up to and including O1b with `vjepa_dim: 1024`
 - Model size reduced (T3) for this dataset size
 
-### D2 — Planned: 1408-dim dataset
-- Larger dataset (exact size TBD)
-- V-JEPA2.1 ViT-Giant embeddings: `[N_clips, 1408]`
-- Set `vjepa_dim: 1408` in config — `vis_proj` becomes `nn.Identity()` automatically
-- Consider restoring 12-layer Q-Former (T3)
+### DS2 — iSign dataset (1408-dim embeddings) ← current
+- Same video-text pairs as DS1
+- Raw V-JEPA2.1 ViT-Giant embeddings: `[N_clips, 4608, 1408]`
+- Spatial pooling via `precompute_spatial_pooling.py` → `[N_clips, 1408]`
+- `vjepa_dim: 1408` in config — `vis_proj` is now `Linear(1408, 1408)` (square, no info loss vs previous 1024→1408 upsampling)
+- Dataset updated to handle raw 3D embeddings online if spatial pooling not precomputed (A13)
 
 ---
 
@@ -293,19 +294,34 @@ Found while auditing the pipeline before the real Stage-1 rerun:
 (flan-t5-base) and mean-pools `last_hidden_state`, instead of the old mT5 shared
 embedding-table lookup (A8).  
 **Reason:** (a) JEPA targets are now context-sensitive, not bag-of-words —
-encoding word order and sentence semantics. (b) The target space now matches the
+encoding word order and sentence semantics. (b) The target space matches the
 Stage-2 generation model (flan-t5-base), so Stage 1 trains the Q-Former toward
-exactly the representation space Stage 2's projection must hit. This end-to-end
-alignment was impossible when the JEPA target was mT5 while generation was flan-t5.  
-**Efficiency:** Targets are precomputed once via
+exactly the representation space Stage 2's projection must bridge to. This
+end-to-end alignment was impossible when the JEPA target was mT5 while generation
+was flan-t5.  
+**Efficiency:** Targets precomputed once via
 `scripts/precompute_text_embeddings.py` → `data/text_embeddings.pt`
-({sample_id: [768]}). `SignTranslationDataset` loads the cache (`text_embed_cache`
-in data.yaml) and injects `text_embed` per item; `collate_fn` stacks it; the
-Stage-1 pipeline uses `batch["text_embed"]` and skips the live encoder. The full
-encoder is never run during training.  
-**MUST VERIFY before training:** the cache must have been built with the *updated*
-`text_encoder.py` + `flan-t5-base` (the first precompute attempt loaded mt5-base
-and crashed). Both produce 768-dim vectors, so a stale cache fails silently.
+({sample_id: [768]}). `SignTranslationDataset` loads the cache and injects
+`text_embed` per item; Stage-1 pipeline uses `batch["text_embed"]` and skips the
+live encoder entirely. Stage 1 training time dropped from ~8 hrs → ~40 min.  
+**Code fixes (codebase sweep, 2026-06-02):** Three hardcoded `"google/mt5-base"`
+fallback defaults updated to `"google/flan-t5-base"`: `configs/model.yaml`
+(`text_encoder_name`), `src/models/pipeline.py` (Stage-2 `lm_name` default),
+`src/data/tokenizer.py` (`LMTokenizer` default). `text_encoder.py` retains the
+mt5 branch for legacy compatibility but will not be invoked with current config.
+
+### A12 — vjepa_dim updated to 1408 (ViT-Giant native dimension)
+**Decision:** `vjepa_dim: 1024 → 1408` in `model.yaml`; `embedding_dim: 1024 → 1408` in `data.yaml`.  
+**Reason:** The actual V-JEPA2.1 ViT-Giant embeddings have dimension 1408. Previous runs were using `vjepa_dim: 1024`, which meant `vis_proj` was a `Linear(1024, 1408)` upsampling — introducing 384 dimensions of learned noise from the projection. With `vjepa_dim: 1408`, `vis_proj` is now `Linear(1408, 1408)`: still a learned transformation but without the dimensional bottleneck. Raw embeddings are `[N_clips, 4608, 1408]` and are spatially pooled to `[N_clips, 1408]` before the Q-Former.
+
+### A13 — Dataset handles 3D embeddings online
+**Decision:** `SignTranslationDataset._load_embedding` now detects `[N, P, D]` tensors and applies mean pooling over the patch dimension automatically.  
+**Reason:** Avoids requiring `precompute_spatial_pooling.py` to be run before training. If raw `[N, 4608, 1408]` files are on disk the pipeline works immediately. Precomputing is still recommended for repeated training (loads smaller files from disk each epoch).
+
+### B14 — Beam search `length_penalty`/`early_stopping` silently ignored
+**Bug:** `beam_search.py` passed `length_penalty=0.6` and `early_stopping=True` to `model.generate()` with `inputs_embeds`. Newer transformers silently ignores these flags when encoder outputs are passed via embeddings, printing: `"The following generation flags are not valid and may be ignored: ['early_stopping', 'length_penalty']"`. Without length penalty, beam search heavily favours short sequences — outputs collapsed to single `.` for most inputs (BLEU collapsed from 3.28 to 2.42 when switching from O1a to O1b).  
+**Fix:** `beam_search.py` now conditionally applies `length_penalty` only when `beam_width > 1` and removes `early_stopping`. Default changed to `beam_width: 1` (greedy) in `stage2.yaml` since greedy outperformed broken beam search.  
+**Impact:** Switching to greedy restored BLEU-4 from 0.03 → 0.06 on O1b.
 
 ---
 
@@ -320,8 +336,60 @@ the diagnostic (D1) showed JEPA doesn't converge cleanly even in isolation. The
 O1 rerun is now bundled with three structural fixes that are the actual levers:
 predictor `pool_source: "all"` (D2.1), `jepa.loss_type: "cosine"` (D2.2), and the
 contextual flan-t5 JEPA targets (A11). The loss reweighting rides along on top.  
-**Status:** Configured (`stage1.yaml`: jepa=2.0/vtc=0.5/vtm=0.5/vtg=1.0, epochs=12,
-cosine). Pending the cache-provenance verification noted in A11.
+**Status:** Two runs completed.
+
+**O1a — Stage 1 with mt5-base targets + Stage 2 (structurally fixed, wrong target encoder):**
+Stage 1 ran with `predictor_pool_source: "all"` + `loss_type: "cosine"` but cache
+was built from mt5-base embedding table (not flan-t5 contextual). JEPA cosine loss
+converged to **0.2266** (cosine similarity ≈ 0.77) — first meaningful JEPA
+convergence, confirming D2.1 and D2.2 were the critical fixes. Stage 1 losses:
+jepa=0.23, vtc=1.50, vtm=0.56, vtg=5.09. Training time: ~40 min (precomputed cache).
+
+Stage 2 results (best.pt, epoch 10, beam=4 + no_repeat_ngram=3 + rep_penalty=1.3):
+
+| Metric | O1a | Previous best (old Stage 1 + flan-t5) | Δ |
+|--------|-----|---------------------------------------|---|
+| BLEU-1 | 3.28 | 3.13 | +5% |
+| BLEU-4 | 0.03 | 0.04 | ≈0 |
+| chrF   | **12.99** | 9.12 | **+42%** |
+
+**Qualitative:** Some outputs are coherent English ("Whether it is a place where
+there are so many places..."), confirming temporal queries now carry signal.
+Persistent issues: subword artifacts (lines 1–3), occasional Cyrillic characters
+(line 8) — both consistent with mt5 target-space mismatch.  
+**Bottleneck:** Stage 1 trained toward mt5 embedding space; Stage 2 flan-t5 LM
+expects a different representation. Target-space alignment (O1b) is the next lever.
+
+**O1b — Stage 1 with flan-t5-base contextual targets + Stage 2 (correct):**
+Stage 1: JEPA cosine converged to **0.3605** (harder contextual targets, expected).
+VTC dropped to **0.908** (vs O1a's 1.505) — flan-t5 contextual embeddings are
+more discriminative for retrieval than mt5 bag-of-words.
+
+Stage 2 initial results (beam=4): BLEU-1=2.42, chrF=6.23 — worse than O1a due to
+beam search mode collapse. Root cause: `early_stopping` and `length_penalty` are
+silently ignored in the current transformers version when using `inputs_embeds`.
+Without length penalty, beam search heavily favours short sequences (`.` + EOS).
+
+**After switching to greedy (beam=1):**
+
+| Metric | O1a beam=4 | O1b beam=1 | Δ |
+|--------|------------|------------|---|
+| BLEU-1 | 3.28 | 3.31 | +1% |
+| BLEU-4 | 0.03 | **0.06** | **+100%** |
+| chrF   | 12.99 | 9.52 | -27% |
+
+BLEU-4=0.06 is the best 4-gram score achieved. Some outputs are long coherent
+English sentences (e.g. multi-sentence paragraph about US Department of Defense).
+No Cyrillic on most outputs — flan-t5 target alignment is working. chrF lower than
+O1a because O1b still has some `.` collapses and subword artifacts.
+
+**Fix applied:** `beam_search.py` conditionally omits `length_penalty`/`early_stopping`
+for greedy; `stage2.yaml` defaults to `beam_width: 1`.
+
+### O1c — Full pipeline with 1408-dim embeddings (pending)
+**Change from O1b:** Switched from DS1 (1024-dim spatially-pooled) to DS2 (1408-dim ViT-Giant native). All other settings identical to O1b: flan-t5-base targets, cosine JEPA loss, predictor pool_source=all, jepa=2.0/vtc=0.5/vtm=0.5/vtg=1.0, 12 Stage-1 epochs, 15 Stage-2 epochs, greedy decoding.  
+**Hypothesis:** Richer 1408-dim features → better Q-Former representations → improved Stage-2 BLEU over O1b (BLEU-4=0.06, chrF=9.52).  
+**Status:** Starting. wandb: `stage1_o1_jepa2_1408` / `stage2_o1_flant5_1408`.
 
 ### O2 — Autoregressive VTG as an alternative Stage-1 objective
 **Observation:** Redesigned VTG (A7) is non-autoregressive and provides a bag-of-words generation signal. A proper autoregressive VTG (causal LM decoding from query tokens) would better shape query representations for Stage 2 generation.  
@@ -329,4 +397,4 @@ cosine). Pending the cache-provenance verification noted in A11.
 **Priority:** Lower than O1 — run O1 ablation first to isolate the JEPA weight effect.
 
 ---
-*Last updated: 2026-06-02*
+*Last updated: 2026-06-02 (O1c starting — 1408-dim embeddings, all structural fixes in place)*

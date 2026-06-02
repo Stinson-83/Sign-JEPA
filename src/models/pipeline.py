@@ -292,7 +292,7 @@ class SignLanguageStage2Pipeline(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        lm_name = getattr(cfg.model, "lm_model_name", "google/mt5-base")
+        lm_name = getattr(cfg.model, "lm_model_name", "google/flan-t5-base")
         use_lora = getattr(cfg.model, "lm_use_lora", False)
         lora_rank = getattr(cfg.model, "lm_lora_rank", 16)
         self.jepa_aux_weight = getattr(cfg.stage2, "jepa_aux_weight", 0.0)

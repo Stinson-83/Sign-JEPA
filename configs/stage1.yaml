@@ -51,4 +51,4 @@ stage1:
   eval_every: 500
   save_dir: "checkpoints/stage1_o1"
   wandb_project: "sign-translation"
-  wandb_run_name: "stage1_o1_jepa2"
+  wandb_run_name: "stage1_o1_jepa2_1408"
