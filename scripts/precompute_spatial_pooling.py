@@ -27,8 +27,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -70,6 +72,12 @@ def parse_args() -> argparse.Namespace:
         "--ext", type=str, default=".pt",
         choices=[".pt", ".npy"],
         help="File extension of the embedding files"
+    )
+    p.add_argument(
+        "--num_workers", type=int, default=min(16, (os.cpu_count() or 4)),
+        help="Threads for parallel I/O. The work is disk-bound (load/save), "
+             "so threads help even though pooling itself is trivial. "
+             "Set to 1 to disable threading."
     )
     return p.parse_args()
 
@@ -128,22 +136,24 @@ def main() -> None:
     # ── Pooler ────────────────────────────────────────────────────────────
     pooler = SpatialPooler(pool_type=pool_type, embedding_dim=embedding_dim)
 
-    # ── Process ───────────────────────────────────────────────────────────
-    n_ok = 0
-    n_skipped = 0
-    n_err = 0
-    t0 = time.time()
-
-    for i, fpath in enumerate(files):
+    # ── Per-file worker ───────────────────────────────────────────────────
+    # Returns a status string: "ok" | "skipped" | "error". Pooling is a cheap
+    # mean; the expensive part is the disk load/save, so we run many in parallel.
+    def process(fpath: Path) -> tuple[str, str | None]:
         try:
+            # Resume support: if the pooled output already exists, skip without
+            # reading the (multi-GB) input over the network. This makes the job
+            # safely restartable — only unprocessed files cost NFS bandwidth.
+            if not args.dry_run and input_dir != output_dir:
+                out_path = output_dir / fpath.name
+                if out_path.exists() and out_path.stat().st_size > 0:
+                    return "skipped", None
+
             x = load_embedding(fpath)
 
             # Already pooled — skip silently
             if x.dim() == 2:
-                n_skipped += 1
-                if args.dry_run and i < 5:
-                    print(f"  SKIP  {fpath.name}  shape={tuple(x.shape)}  (already 2D)")
-                continue
+                return "skipped", f"  SKIP  {fpath.name}  shape={tuple(x.shape)}  (already 2D)"
 
             if x.dim() != 3:
                 raise ValueError(
@@ -153,22 +163,51 @@ def main() -> None:
             pooled = pooler(x)   # [N, P, D] → [N, D]
 
             if args.dry_run:
-                if i < 5:
-                    print(
-                        f"  POOL  {fpath.name}  "
-                        f"{tuple(x.shape)} → {tuple(pooled.shape)}"
-                    )
-                if i == 5:
-                    print(f"  ... (showing first 5 only)")
-            else:
-                out_path = output_dir / fpath.name
-                save_embedding(pooled, out_path)
+                return "ok", f"  POOL  {fpath.name}  {tuple(x.shape)} → {tuple(pooled.shape)}"
 
-            n_ok += 1
+            save_embedding(pooled, output_dir / fpath.name)
+            return "ok", None
 
         except Exception as exc:
-            print(f"  ERROR {fpath.name}: {exc}")
+            return "error", f"  ERROR {fpath.name}: {exc}"
+
+    # ── Process ───────────────────────────────────────────────────────────
+    n_ok = 0
+    n_skipped = 0
+    n_err = 0
+    n_done = 0
+    total = len(files)
+    workers = max(1, args.num_workers)
+    print(f"Workers   : {workers}")
+    t0 = time.time()
+
+    if workers == 1:
+        results = (process(f) for f in files)
+    else:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = [pool.submit(process, f) for f in files]
+        results = (fut.result() for fut in as_completed(futures))
+
+    for status, msg in results:
+        n_done += 1
+        if status == "ok":
+            n_ok += 1
+            if msg and args.dry_run and n_ok <= 5:
+                print(msg)
+            elif msg is None and n_done % 500 == 0:
+                rate = n_done / (time.time() - t0)
+                print(f"  {n_done}/{total}  ({rate:.0f} files/s)")
+        elif status == "skipped":
+            n_skipped += 1
+            if msg and args.dry_run and n_skipped <= 5:
+                print(msg)
+        else:  # error
             n_err += 1
+            if msg:
+                print(msg)
+
+    if workers != 1:
+        pool.shutdown()
 
     elapsed = time.time() - t0
 

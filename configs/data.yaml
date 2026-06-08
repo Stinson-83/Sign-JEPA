@@ -2,13 +2,13 @@
 data:
   root: "data"
   embeddings_dir: "embeddings"          # under root, so data/embeddings/
-  train_csv: "train.csv"                # under root, so data/train.csv
+  train_csv: "train.csv"
   val_csv: "val.csv"
   test_csv: "test.csv"
   
   # CSV column names — match whatever your CSV actually uses
-  id_column: "uid"
-  text_column: "text"
+  id_column: "SENTENCE_ID"
+  text_column: "SENTENCE"
 
   embedding_dim: 1408                   # V-JEPA2.1 ViT-Giant output dim (after spatial pooling over 4608 patches)
   max_seq_len: 80                       # truncate videos longer than this (clip-level)

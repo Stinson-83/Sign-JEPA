@@ -13,7 +13,7 @@ Input contract (from collate_fn):
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import BertTokenizer
+from transformers import AutoTokenizer
 
 from src.models.qformer import SignLanguageVideoQFormer
 from src.models.predictor import JEPAPredictor
@@ -53,8 +53,10 @@ class SignLanguageStage1Pipeline(nn.Module):
         # ── task heads ──────────────────────────────────────────────
         # VTM: takes [video_embed; text_embed] concatenated → 2-class head
         self.vtm_head = nn.Linear(2 * query_dim, 2)
-        # VTG: fresh word embedding table (trained from scratch during Stage 1)
-        self.tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
+        # VTG: flan-t5 tokenizer so VTG gradient targets the same vocab space as Stage 2.
+        # Q-Former self-attention is still BERT-init; only the VTG vocabulary changes.
+        vtg_lm_name = getattr(cfg.model, "lm_model_name", "google/flan-t5-base")
+        self.tokenizer = AutoTokenizer.from_pretrained(vtg_lm_name, use_fast=True)
         self.word_embeddings = nn.Embedding(self.tokenizer.vocab_size, query_dim)
         self.lm_head = nn.Linear(query_dim, self.tokenizer.vocab_size, bias=False)
 
@@ -213,8 +215,9 @@ class SignLanguageStage1Pipeline(nn.Module):
         pipeline.predictor = JEPAPredictor(cfg)
         pipeline.text_encoder = FrozenTextEncoder(cfg)
 
-        pipeline.tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
         pipeline.vtm_head = nn.Linear(2 * query_dim, 2)
+        vtg_lm_name = getattr(cfg.model, "lm_model_name", "google/flan-t5-base")
+        pipeline.tokenizer = AutoTokenizer.from_pretrained(vtg_lm_name, use_fast=True)
         pipeline.word_embeddings = nn.Embedding(pipeline.tokenizer.vocab_size, query_dim)
         pipeline.lm_head = nn.Linear(query_dim, pipeline.tokenizer.vocab_size, bias=False)
 

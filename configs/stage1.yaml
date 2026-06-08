@@ -4,9 +4,9 @@ stage1:
   # Goal: JEPA dominates so temporal queries get proper alignment signal
   loss_weights:
     vtc: 0.5
-    vtm: 0.5
-    vtg: 1.0
-    jepa: 2.0
+    vtm: 0.3
+    vtg: 0.3
+    jepa: 4.0
   
   # VTC-specific
   vtc:
@@ -15,7 +15,7 @@ stage1:
   # VTM hard-negative settings
   vtm:
     num_hard_negatives: 1                 # per positive
-    num_random_negatives: 1
+    num_random_negatives: 0
     hard_neg_start_epoch: 2               # ease in: random-only for first 2 epochs
   
   # JEPA-specific

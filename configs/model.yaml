@@ -21,25 +21,25 @@ model:
   # With "summary" the predictor only pooled the 4 summary queries, so JEPA
   # never directly trained the temporal queries — defeating the O1 ablation.
   predictor_pool_source: "all"                 # "summary" | "all"
-  predictor_pool_type: "mean"                  # "mean"    | "attention"
+  predictor_pool_type: "attention"              # "mean"    | "attention"
 
   # ── Text encoder f_T (frozen, produces JEPA targets) ────────────────────
-  # flan-t5-base: target space matches the Stage-2 LM so Q-Former is trained
-  # toward the same representation space it must bridge to in Stage 2.
-  text_encoder_name: "google/flan-t5-base"
-  text_embed_dim: 768
+  # flan-t5-large: richer 1024-dim contextual targets vs base's 768-dim.
+  # Must match lm_model_name so JEPA target space == Stage-2 LM space.
+  text_encoder_name: "google/flan-t5-large"
+  text_embed_dim: 1024
+
+  # ── Predictor ψ output dim must match text_embed_dim ────────────────────
+  # (predictor_hidden_dim unchanged; only output projection changes)
 
   # ── Projection π (Q-Former → LM bridge, Stage 2) ────────────────────────
   projection:
-    input_dim: 768                             # Q-Former output dim
-    output_dim: 768                            # flan-t5-base d_model
+    input_dim: 768                             # Q-Former output dim (unchanged)
+    output_dim: 1024                           # flan-t5-large d_model
 
   # ── Language model (Stage 2) ─────────────────────────────────────────────
-  # flan-t5-base: English T5 instruction-tuned on FLAN (~1800 NLP tasks).
-  # Better than mT5/flan-mT5 for English-only output: no multilingual noise,
-  # no span-corruption prior, strong English generation prior.
-  # mt5-base failed: unconditional prior (<pad>→<extra_id_0>) could not be
-  # overcome with 24K samples + LoRA; generation always collapsed to span-fill.
-  lm_model_name: "google/flan-t5-base"
+  # flan-t5-large: 770M params, 1024-dim, stronger English generation prior
+  # than base (250M). Same FLAN instruction tuning — no multilingual noise.
+  lm_model_name: "google/flan-t5-large"
   lm_use_lora: true                            # LoRA on flan-t5 q,v attention matrices
   lm_lora_rank: 16
