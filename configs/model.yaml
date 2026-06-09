@@ -24,22 +24,15 @@ model:
   predictor_pool_type: "attention"              # "mean"    | "attention"
 
   # ── Text encoder f_T (frozen, produces JEPA targets) ────────────────────
-  # flan-t5-large: richer 1024-dim contextual targets vs base's 768-dim.
-  # Must match lm_model_name so JEPA target space == Stage-2 LM space.
-  text_encoder_name: "google/flan-t5-large"
-  text_embed_dim: 1024
-
-  # ── Predictor ψ output dim must match text_embed_dim ────────────────────
-  # (predictor_hidden_dim unchanged; only output projection changes)
+  text_encoder_name: "google/flan-t5-base"
+  text_embed_dim: 768
 
   # ── Projection π (Q-Former → LM bridge, Stage 2) ────────────────────────
   projection:
-    input_dim: 768                             # Q-Former output dim (unchanged)
-    output_dim: 1024                           # flan-t5-large d_model
+    input_dim: 768                             # Q-Former output dim
+    output_dim: 768                            # flan-t5-base d_model
 
   # ── Language model (Stage 2) ─────────────────────────────────────────────
-  # flan-t5-large: 770M params, 1024-dim, stronger English generation prior
-  # than base (250M). Same FLAN instruction tuning — no multilingual noise.
-  lm_model_name: "google/flan-t5-large"
+  lm_model_name: "google/flan-t5-base"
   lm_use_lora: true                            # LoRA on flan-t5 q,v attention matrices
   lm_lora_rank: 16

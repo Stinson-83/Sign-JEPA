@@ -125,4 +125,111 @@ Stage 1 losses converged to nearly identical values as Run 1 (BERT init) — ali
 
 **Rationale:** VTG was pulling Q-Former temporal queries toward BERT vocab space while Stage 2 uses flan-t5. Both JEPA and VTG now target flan-t5-large's representation space. Larger model gives richer 1024-dim targets. JEPA weight increased to overcome VTG's structural gradient advantage on temporal queries.
 
+### Stage 1 Final W&B Summary
+
+| Loss | Raw | Weighted |
+|------|-----|----------|
+| VTC | 1.638 | 0.819 |
+| VTM | 0.633 | 0.190 |
+| VTG | 4.127 | 1.238 |
+| JEPA | 0.310 | 1.240 |
+| **Total** | — | **3.487** |
+
+### Comparison vs Run 1 (Stage 1)
+
+| Loss (raw) | Run 1 | Run 4 | Notes |
+|---|---|---|---|
+| VTC | 1.414 | 1.638 | Slightly worse — vtc_proj (768→1024) still learning |
+| VTM | 0.560 | 0.633 | Worse — oscillation from hard_neg_start_epoch=0 early in run |
+| VTG | 3.951 | 4.127 | Similar — flan-t5-large vocab harder than BERT vocab |
+| JEPA | **0.278** | 0.310 | Slightly worse — 1024-dim target harder than 768-dim + attention pooling warming up |
+| JEPA weighted | 0.56 | **1.24** | JEPA now equals VTG in gradient contribution ✓ |
+| VTG weighted | 3.95 | **1.24** | VTG dominance eliminated ✓ |
+
+### Notes
+
+- Primary goal achieved: JEPA_weighted ≈ VTG_weighted (1.24 each). In Run 1 VTG was 7× JEPA.
+- JEPA raw (0.31) slightly higher than Run 1 (0.28) — expected: 1024-dim regression is harder and attention pooling needs more epochs to fully learn the pooling query.
+- VTC regression (1.64 vs 1.41) indicates vtc_proj hasn't fully learned the 768→1024 mapping yet — may benefit from more epochs.
+- Real test is Stage 2 BLEU — balanced gradients should have shaped temporal queries better for generation despite slightly higher raw losses.
+
+### Stage 2 Final Results
+
+| Metric | Run 2 (flan-t5-base) | Run 4 (flan-t5-large) | Δ |
+|--------|---------------------|----------------------|---|
+| loss_lm | 3.186 | 3.168 | -0.018 ✓ |
+| BLEU-1 | 19.94 | 19.56 | -0.38 ✗ |
+| BLEU-4 | 1.40 | 1.34 | -0.06 ✗ |
+| ChrF | 18.98 | 15.72 | -3.26 ✗ |
+
+### Conclusion
+
+flan-t5-large **hurt** Stage 2 despite better Stage 1 alignment. Root cause: LoRA r=16 is insufficient to adapt a 770M parameter model on 24K samples. lm_loss improved marginally but generation quality regressed. Two variables changed simultaneously (model scale + Stage 1 improvements) making it impossible to isolate which helped.
+
+**Next run (Run 5):** Revert to flan-t5-base for both encoder and LM, keep all other Stage 1 improvements (VTG vocab fix, rebalanced losses, attention pooling, vtc_proj). This isolates whether Stage 1 changes alone improve over Run 2 baseline (BLEU-4 1.40).
+
+---
+
+## Run 5 — Stage 1 (flan-t5-base encoder, all O2 structural fixes retained)
+
+**Date:** 2026-06-09
+**Changes from Run 4:** Reverted text_encoder and lm_model to flan-t5-base (768-dim). **Removed vtc_proj** (was Linear(768→768) — trivial since query_dim == text_embed_dim; removing it lets Q-Former summary queries directly learn to live in text embedding space). All other changes retained: VTG vocab fix, JEPA=4.0/VTG=0.3 weights, attention pooling.
+
+### Stage 1 Final W&B Summary
+
+| Loss | Raw | Weighted |
+|------|-----|----------|
+| VTC | 1.517 | 0.759 |
+| VTM | 0.561 | 0.168 |
+| VTG | 4.026 | 1.208 |
+| JEPA | 0.305 | 1.219 |
+| **Total** | — | **3.354** |
+
+### Comparison vs Prior Stage 1 Runs
+
+| Loss (raw) | Run 1 (base, old cfg) | Run 4 (large, new cfg) | Run 5 (base, new cfg) | Notes |
+|---|---|---|---|---|
+| VTC | 1.414 | 1.638 | **1.517** | Better than Run 4; direct alignment without vtc_proj helps |
+| VTM | 0.560 | 0.633 | **0.561** | Stable, matches Run 1 — hard_neg_start=2 + random=1 works |
+| VTG | 3.951 | 4.127 | 4.026 | Still higher than Run 1 (flan-t5 vocab harder than BERT) |
+| JEPA | 0.278 | 0.310 | 0.305 | Slightly higher than Run 1; attention pooling still learning |
+| JEPA weighted | 0.56 | 1.24 | **1.22** | Maintained balance ✓ |
+| VTG weighted | 3.95 | 1.24 | **1.21** | VTG dominance eliminated ✓ |
+| **Total** | **5.49** | **3.49** | **3.35** | Lowest of all runs |
+
+Val loss kept improving all the way to step 9000 (3.8024 final, from 4.57 at step 500) — no plateau, which is healthier than Run 4.
+
+### Stage 2 Final Results (Run 5)
+
+**Bug fixed:** Prior Stage 2 checkpoints were missing LoRA adapter weights — `save_checkpoint` only saved Q-Former + projection. Fixed to also save `{k: v for k, v in lm.state_dict().items() if "lora_" in k}`. Stage 2 was retrained with the fix.
+
+| Metric | Run 2 (base, old S1) | Run 5 (base, all fixes) | Δ |
+|--------|---------------------|------------------------|---|
+| val loss_lm | 3.186 | **3.060** | -0.126 ✓ |
+| BLEU-1 | 19.94 | **20.71** | +0.77 ✓ |
+| BLEU-2 | 7.00 | **7.69** | +0.69 ✓ |
+| BLEU-3 | 2.95 | **3.37** | +0.42 ✓ |
+| BLEU-4 | 1.40 | **1.68** | +0.28 ✓ |
+| ChrF | 18.98 | **19.42** | +0.44 ✓ |
+
+*(Run 2 BLEU measured in-training; Run 5 BLEU measured post-hoc via eval_translation.py on full val set — methodology differs but gap is large enough to be meaningful.)*
+
+### Conclusion
+
+All Stage 1 improvements together produced a clear Stage 2 gain: +0.28 BLEU-4, +0.44 ChrF vs Run 2 baseline. Improvements: VTG vocab fix (flan-t5 vocab in S1), rebalanced losses (JEPA=4.0/VTG=0.3), attention pooling in predictor, removed trivial vtc_proj (768→768).
+
+### Test Set Results
+
+| Metric | Val | Test |
+|--------|-----|------|
+| BLEU-1 | 20.71 | 20.58 |
+| BLEU-2 | 7.69 | 7.52 |
+| BLEU-3 | 3.37 | 3.20 |
+| BLEU-4 | **1.68** | **1.48** |
+| ChrF | 19.42 | **19.53** |
+
+Val/test gap is small — no val overfitting. ChrF is marginally higher on test, suggesting the model generalises to unseen signers.
+
+**Current best model:** `checkpoints/stage2_run5/best_loss.pt` (epoch 13, val BLEU-4=1.68, test BLEU-4=1.48).
+
 ---

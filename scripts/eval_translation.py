@@ -115,9 +115,9 @@ def main():
     ref_file = out_dir / f"{ckpt_stem}_{args.split}_references.txt"
     id_file = out_dir / f"{ckpt_stem}_{args.split}_ids.txt"
 
-    hyp_file.write_text("\n".join(all_hypotheses))
-    ref_file.write_text("\n".join(all_references))
-    id_file.write_text("\n".join(all_ids))
+    hyp_file.write_text("\n".join(all_hypotheses), encoding="utf-8")
+    ref_file.write_text("\n".join(all_references), encoding="utf-8")
+    id_file.write_text("\n".join(all_ids), encoding="utf-8")
 
     print(f"\nPredictions saved to: {hyp_file}")
     print(f"References   saved to: {ref_file}")

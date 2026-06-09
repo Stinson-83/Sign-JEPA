@@ -15,8 +15,8 @@ stage1:
   # VTM hard-negative settings
   vtm:
     num_hard_negatives: 1                 # per positive
-    num_random_negatives: 0
-    hard_neg_start_epoch: 2               # ease in: random-only for first 2 epochs
+    num_random_negatives: 1
+    hard_neg_start_epoch: 2               # random-only warmup; hard negatives after VTC embeddings stabilise
   
   # JEPA-specific
   # cosine (not mse): flan-t5 contextual targets have large/variable magnitude,
@@ -49,6 +49,6 @@ stage1:
   # Logging / checkpointing
   log_every: 50
   eval_every: 500
-  save_dir: "checkpoints/stage1_o1"
+  save_dir: "checkpoints/stage1_run5"
   wandb_project: "sign-translation"
-  wandb_run_name: "stage1_o1_jepa2_1408"
+  wandb_run_name: "stage1_run5_base_all_fixes"

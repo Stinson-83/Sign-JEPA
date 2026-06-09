@@ -76,7 +76,11 @@ def main() -> None:
     rows: list[tuple[str, str]] = []
     for split in args.splits:
         explicit = getattr(cfg.data, f"{split}_csv", None)
-        csv_path = Path(explicit) if explicit else Path(cfg.data.root) / f"{split}.csv"
+        if explicit:
+            p = Path(explicit)
+            csv_path = p if p.is_absolute() else Path(cfg.data.root) / p
+        else:
+            csv_path = Path(cfg.data.root) / f"{split}.csv"
         if not csv_path.exists():
             print(f"  WARNING: {csv_path} not found — skipping")
             continue

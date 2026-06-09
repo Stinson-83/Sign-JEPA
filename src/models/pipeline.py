@@ -51,7 +51,7 @@ class SignLanguageStage1Pipeline(nn.Module):
         self.text_encoder = FrozenTextEncoder(cfg)
 
         # ── task heads ──────────────────────────────────────────────
-        # VTM: takes [video_embed; text_embed] concatenated → 2-class head
+        # VTM: [video_pool; text_embed] → 2-class head; dims match since query_dim == text_embed_dim
         self.vtm_head = nn.Linear(2 * query_dim, 2)
         # VTG: flan-t5 tokenizer so VTG gradient targets the same vocab space as Stage 2.
         # Q-Former self-attention is still BERT-init; only the VTG vocabulary changes.
@@ -116,18 +116,18 @@ class SignLanguageStage1Pipeline(nn.Module):
         implemented by concatenating mean-pooled video and text embeddings
         and running them through a binary classification head.
         """
-        video_embed = self.pool_visual(query_output)      # [B, D]
+        video_embed = self.pool_visual(query_output)                 # [B, query_dim]
 
         neg_info = self.hard_neg_miner.mine(video_norm, text_norm, epoch=epoch)
         neg_v = neg_info["neg_video_idx"]                 # [N_neg]
         neg_t = neg_info["neg_text_idx"]                  # [N_neg]
 
         # positive pairs: matched (video_i, text_i)
-        pos_input = torch.cat([video_embed, text_embeds], dim=-1)       # [B, 2D]
+        pos_input = torch.cat([video_embed, text_embeds], dim=-1)       # [B, 2*text_embed_dim]
         pos_logits = self.vtm_head(pos_input)                           # [B, 2]
 
         # negative pairs: mismatched (video_neg, text_neg)
-        neg_input = torch.cat([video_embed[neg_v], text_embeds[neg_t]], dim=-1)  # [N_neg, 2D]
+        neg_input = torch.cat([video_embed[neg_v], text_embeds[neg_t]], dim=-1)  # [N_neg, 2*text_embed_dim]
         neg_logits = self.vtm_head(neg_input)                           # [N_neg, 2]
 
         all_logits = torch.cat([pos_logits, neg_logits], dim=0)
@@ -418,12 +418,15 @@ class SignLanguageStage2Pipeline(nn.Module):
         return ckpt.get("epoch", 0)
 
     def save_checkpoint(self, path: str, epoch: int, optimizer=None):
-        """Save trainable Stage-2 state (Q-Former + projection; not the frozen LM)."""
+        """Save trainable Stage-2 state (Q-Former + projection + LoRA adapters)."""
         ckpt = {
             "epoch": epoch,
             "qformer": self.qformer.state_dict(),
             "projection": self.projection.state_dict(),
         }
+        if self._lora_enabled:
+            # Save only LoRA adapter parameters (the trainable subset of the LM)
+            ckpt["lm_lora"] = {k: v for k, v in self.lm.state_dict().items() if "lora_" in k}
         if self.predictor is not None:
             ckpt["predictor"] = self.predictor.state_dict()
         if optimizer is not None:
@@ -435,6 +438,9 @@ class SignLanguageStage2Pipeline(nn.Module):
         ckpt = torch.load(path, map_location="cpu")
         self.qformer.load_state_dict(ckpt["qformer"])
         self.projection.load_state_dict(ckpt["projection"])
+        if "lm_lora" in ckpt and self._lora_enabled:
+            # strict=False: base LM weights stay frozen; only LoRA deltas are overwritten
+            self.lm.load_state_dict(ckpt["lm_lora"], strict=False)
         if self.predictor is not None and "predictor" in ckpt:
             self.predictor.load_state_dict(ckpt["predictor"])
         return ckpt.get("epoch", 0)
