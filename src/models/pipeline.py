@@ -44,6 +44,8 @@ class SignLanguageStage1Pipeline(nn.Module):
         self.num_t = num_t
         self.num_sm = num_sm
         self.total_queries = num_t + num_sm
+        # "summary" = pool only the last num_sm queries (default); "all" = pool all 32
+        self.vtc_pool_queries = getattr(cfg.model, "vtc_pool_queries", "summary")
 
         # ── sub-modules ─────────────────────────────────────────────
         self.qformer = SignLanguageVideoQFormer(cfg)
@@ -82,7 +84,9 @@ class SignLanguageStage1Pipeline(nn.Module):
     # ------------------------------------------------------------------ #
 
     def pool_visual(self, query_output: torch.Tensor) -> torch.Tensor:
-        """Mean-pool summary queries → [B, D] for VTC."""
+        """Pool queries → [B, D] for VTC/VTM. Uses summary-only or all queries per config."""
+        if self.vtc_pool_queries == "all":
+            return query_output.mean(dim=1)
         return query_output[:, self.num_t:, :].mean(dim=1)
 
     @torch.no_grad()
@@ -187,7 +191,8 @@ class SignLanguageStage1Pipeline(nn.Module):
         losses["vtc"] = vtc_loss
         losses["jepa"] = self._compute_jepa(query_output, text_embeds)
         losses["vtm"] = self._compute_vtm(query_output, text_embeds, video_norm, text_norm, epoch)
-        losses["vtg"] = self._compute_vtg(query_output, tok)
+        if self.combined_loss_fn.w_vtg > 0.0:
+            losses["vtg"] = self._compute_vtg(query_output, tok)
 
         total_loss, log_dict = self.combined_loss_fn(losses)
         return total_loss, log_dict
@@ -209,6 +214,7 @@ class SignLanguageStage1Pipeline(nn.Module):
         pipeline.num_t = num_t
         pipeline.num_sm = num_sm
         pipeline.total_queries = num_t + num_sm
+        pipeline.vtc_pool_queries = getattr(cfg.model, "vtc_pool_queries", "summary")
 
         # Q-Former with pretrained weights
         pipeline.qformer = SignLanguageVideoQFormer.from_pretrained_weights(cfg)

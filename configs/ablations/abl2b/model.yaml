@@ -1,0 +1,32 @@
+# configs/ablations/abl2b/model.yaml
+# Ablation 2b: No MoE, VTC uses all 32 queries, attention pooling
+model:
+  query_dim: 768
+  num_t_queries: 28
+  num_sm_queries: 4
+  vjepa_dim: 1408
+
+  qformer_num_layers: 6
+  qformer_num_heads: 8
+  qformer_intermediate_size: 1536
+  qformer_encoder_hidden_size: 1408
+  qformer_cross_attn_freq: 2
+  qformer_use_moe: false                        # ← MoE OFF
+
+  predictor_hidden_dim: 1536
+  predictor_layers: 2
+  predictor_pool_source: "all"
+  predictor_pool_type: "attention"              # ← attention pooling
+
+  vtc_pool_queries: "all"                       # ← VTC pools all 32 queries
+
+  text_encoder_name: "google/flan-t5-base"
+  text_embed_dim: 768
+
+  projection:
+    input_dim: 768
+    output_dim: 768
+
+  lm_model_name: "google/flan-t5-base"
+  lm_use_lora: true
+  lm_lora_rank: 16

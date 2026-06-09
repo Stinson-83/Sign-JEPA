@@ -100,11 +100,14 @@ class SignLanguageVideoQFormer(nn.Module):
         
         # BLIP-2 Q-Former Backbone
         self.qformer = Blip2QFormerModel(qformer_config)
-        
-        # Simplify MoE Experts: Keep only temporal and summary experts
-        for layer in self.qformer.encoder.layer:
-            layer.intermediate_query = QueryMoEIntermediate(qformer_config, self.num_t, self.num_sm)
-            layer.output_query = QueryMoEOutput(qformer_config, self.num_t, self.num_sm)
+
+        self.use_moe = getattr(cfg.model, "qformer_use_moe", True)
+        if self.use_moe:
+            for layer in self.qformer.encoder.layer:
+                layer.intermediate_query = QueryMoEIntermediate(qformer_config, self.num_t, self.num_sm)
+                layer.output_query = QueryMoEOutput(qformer_config, self.num_t, self.num_sm)
+        # when use_moe=False, the standard single-FFN Blip2QFormerIntermediate/Output layers
+        # already installed by Blip2QFormerModel are left in place
         
         # Combined learnable query tokens (Temporal + Summary)
         self.query_tokens = nn.Parameter(torch.zeros(1, self.total_queries, self.query_dim))
@@ -237,28 +240,35 @@ class SignLanguageVideoQFormer(nn.Module):
                     bert_layer.attention.output.LayerNorm.state_dict()
                 )
 
-            # FFN weights — copy into both MoE experts so they start identically
+            # FFN weights — copy to MoE experts (both) or standard FFN
             try:
                 bert_inter_w = bert_layer.intermediate.dense.weight.data
                 bert_inter_b = bert_layer.intermediate.dense.bias.data
                 bert_out_w   = bert_layer.output.dense.weight.data
                 bert_out_b   = bert_layer.output.dense.bias.data
 
-                for expert_interm in [
-                    qf_layer.intermediate_query.t_interm,
-                    qf_layer.intermediate_query.sm_interm,
-                ]:
-                    if expert_interm.dense.weight.shape == bert_inter_w.shape:
-                        expert_interm.dense.weight.data.copy_(bert_inter_w)
-                        expert_interm.dense.bias.data.copy_(bert_inter_b)
-
-                for expert_out in [
-                    qf_layer.output_query.t_out,
-                    qf_layer.output_query.sm_out,
-                ]:
-                    if expert_out.dense.weight.shape == bert_out_w.shape:
-                        expert_out.dense.weight.data.copy_(bert_out_w)
-                        expert_out.dense.bias.data.copy_(bert_out_b)
+                if model.use_moe:
+                    for expert_interm in [
+                        qf_layer.intermediate_query.t_interm,
+                        qf_layer.intermediate_query.sm_interm,
+                    ]:
+                        if expert_interm.dense.weight.shape == bert_inter_w.shape:
+                            expert_interm.dense.weight.data.copy_(bert_inter_w)
+                            expert_interm.dense.bias.data.copy_(bert_inter_b)
+                    for expert_out in [
+                        qf_layer.output_query.t_out,
+                        qf_layer.output_query.sm_out,
+                    ]:
+                        if expert_out.dense.weight.shape == bert_out_w.shape:
+                            expert_out.dense.weight.data.copy_(bert_out_w)
+                            expert_out.dense.bias.data.copy_(bert_out_b)
+                else:
+                    if qf_layer.intermediate_query.dense.weight.shape == bert_inter_w.shape:
+                        qf_layer.intermediate_query.dense.weight.data.copy_(bert_inter_w)
+                        qf_layer.intermediate_query.dense.bias.data.copy_(bert_inter_b)
+                    if qf_layer.output_query.dense.weight.shape == bert_out_w.shape:
+                        qf_layer.output_query.dense.weight.data.copy_(bert_out_w)
+                        qf_layer.output_query.dense.bias.data.copy_(bert_out_b)
             except AttributeError:
                 pass  # layer structure differs — skip silently
 

@@ -1,0 +1,41 @@
+# configs/ablations/abl2b/stage1.yaml
+# Ablation 2b: same weights as 2a, attention pooling
+stage1:
+  loss_weights:
+    vtc: 0.5
+    vtm: 0.5
+    vtg: 0.0
+    jepa: 2.0
+
+  vtc:
+    temperature: 0.07
+
+  vtm:
+    num_hard_negatives: 1
+    num_random_negatives: 1
+    hard_neg_start_epoch: 2
+
+  jepa:
+    loss_type: "cosine"
+
+  optimizer:
+    name: "AdamW"
+    lr: 1.0e-4
+    weight_decay: 0.05
+    betas: [0.9, 0.98]
+
+  schedule:
+    name: "cosine_with_warmup"
+    warmup_steps: 300
+    total_steps: 9000
+
+  epochs: 12
+  grad_accum_steps: 1
+  grad_clip_norm: 1.0
+  mixed_precision: "bf16"
+
+  log_every: 50
+  eval_every: 500
+  save_dir: "checkpoints/abl2b_no_moe_attn/stage1"
+  wandb_project: "sign-translation"
+  wandb_run_name: "abl2b_no_moe_attn_s1"
