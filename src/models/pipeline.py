@@ -304,6 +304,8 @@ class SignLanguageStage2Pipeline(nn.Module):
         lm_name = getattr(cfg.model, "lm_model_name", "google/flan-t5-base")
         use_lora = getattr(cfg.model, "lm_use_lora", False)
         lora_rank = getattr(cfg.model, "lm_lora_rank", 16)
+        lora_targets = getattr(cfg.model, "lm_lora_targets", ["q", "v"])
+        lora_alpha = getattr(cfg.model, "lm_lora_alpha", 32)
         self.jepa_aux_weight = getattr(cfg.stage2, "jepa_aux_weight", 0.0)
 
         # Q-Former (trainable, weights loaded from Stage-1 checkpoint later)
@@ -317,7 +319,7 @@ class SignLanguageStage2Pipeline(nn.Module):
         self.lm = AutoModelForSeq2SeqLM.from_pretrained(lm_name)
         self._lora_enabled = use_lora
         if use_lora:
-            self.lm = self._apply_lora(self.lm, lora_rank)
+            self.lm = self._apply_lora(self.lm, lora_rank, lora_targets, lora_alpha)
         else:
             for p in self.lm.parameters():
                 p.requires_grad = False
@@ -342,7 +344,7 @@ class SignLanguageStage2Pipeline(nn.Module):
             self.jepa_loss_fn = None
 
     @staticmethod
-    def _apply_lora(lm, rank: int):
+    def _apply_lora(lm, rank: int, targets: list[str], alpha: int):
         try:
             from peft import get_peft_model, LoraConfig, TaskType  # type: ignore[import-not-found]
         except ImportError:
@@ -350,8 +352,8 @@ class SignLanguageStage2Pipeline(nn.Module):
         lora_cfg = LoraConfig(
             task_type=TaskType.SEQ_2_SEQ_LM,
             r=rank,
-            lora_alpha=32,
-            target_modules=["q", "v"],
+            lora_alpha=alpha,
+            target_modules=targets,
             lora_dropout=0.1,
             bias="none",
         )

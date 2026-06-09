@@ -362,6 +362,27 @@ All BLEU numbers below use beam=4.
 
 *(Abl1/Abl2a/Run5 beam=4 not re-evaluated; greedy results in earlier table)*
 
+---
+
+## Run 6 — Expanded LoRA (r=32, targets=q,v,o, alpha=64)
+
+Reuses Abl2b Stage 1 checkpoint. Stage 2 only change: rank 16→32, alpha 32→64, add "o" (attention output) to LoRA targets. Evaluated with beam=4.
+
+**Note on "k" target**: In PEFT 0.4.0, `target_modules` uses `endswith` matching. "k" matches `encoder.block` and `decoder.block` (ModuleLists), crashing training. Dropped "k"; used ["q", "v", "o"] instead.
+
+| Metric | Abl2b (r=16, q,v, beam=4) | Run 6 (r=32, q,v,o, beam=4) |
+|--------|--------------------------|------------------------------|
+| val loss_lm | 3.085 | **3.045** |
+| val BLEU-4 | **1.99** | 1.85 |
+| test BLEU-4 | **1.80** | 1.74 |
+| test ChrF | **18.06** | 17.95 |
+
+**Negative result.** Lower val loss but lower BLEU — more LoRA parameters overfit the training distribution without improving generation quality. Rank=16, targets=[q,v] remains the best Stage 2 config. The "o" projection or higher rank adds capacity the 6000-step schedule cannot usefully exploit.
+
+**Current best: Abl2b + beam=4 — val BLEU-4=1.99, test BLEU-4=1.80.**
+
+---
+
 ### Key findings
 
 1. **Removing MoE helps**: Both no-MoE configs (Abl2a, Abl2b) outperform their MoE counterparts on val BLEU. The hard-positional expert routing may be too rigid for the query structure.
