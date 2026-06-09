@@ -20,7 +20,7 @@ stage2:
     total_steps: 6000
 
   generation:
-    beam_width: 1
+    beam_width: 4
     length_penalty: 0.6
     max_new_tokens: 64
 

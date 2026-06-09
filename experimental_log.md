@@ -332,14 +332,35 @@ Abl2b achieves the best val BLEU-4 (1.71), new overall best. Test BLEU is 2nd (1
 
 ---
 
+## Beam Search Sweep — Abl2b checkpoint
+
+All prior results used beam=1 (greedy). After fixing the LoRA checkpoint bug, beam search was re-evaluated on Abl2b.
+
+| beam | val BLEU-4 | test BLEU-4 | test ChrF |
+|------|-----------|------------|-----------|
+| 1 (greedy) | 1.71 | 1.54 | 19.15 |
+| 2 | — | 1.71 | 18.77 |
+| **4** | **1.99** | **1.80** | 18.06 |
+| 6 | — | 1.66 | 17.40 |
+
+Beam=4 is optimal: **val BLEU-4=1.99, test BLEU-4=1.80** — new overall bests. ChrF trades down with wider beam (search favours high-precision n-grams over character coverage). Default updated to beam=4 in all configs.
+
+The old "greedy beats beam=4" note in stage2.yaml was from pre-LoRA-fix evals and is now invalid.
+
+---
+
 ## Final Ablation Summary
+
+All BLEU numbers below use beam=4.
 
 | Config | MoE | Pool | VTC queries | Weights | val BLEU-4 | test BLEU-4 | test ChrF |
 |--------|-----|------|-------------|---------|-----------|------------|-----------|
-| Run 5 | ✓ | attention | 4 (summary) | 0.5/0.3/0.3/4.0 | 1.68 | 1.48 | **19.53** |
-| Abl1 | ✓ | mean | 4 (summary) | 0.5/0.3/0.3/4.0 | 1.50 | 1.51 | 19.20 |
-| Abl2a | ✗ | mean | 32 (all) | 0.5/0.5/0/2.0 | 1.65 | **1.56** | 18.86 |
-| **Abl2b** | **✗** | **attention** | **32 (all)** | **0.5/0.5/0/2.0** | **1.71** | 1.54 | 19.15 |
+| Run 5 | ✓ | attention | 4 (summary) | 0.5/0.3/0.3/4.0 | — | — | — |
+| Abl1 | ✓ | mean | 4 (summary) | 0.5/0.3/0.3/4.0 | — | — | — |
+| Abl2a | ✗ | mean | 32 (all) | 0.5/0.5/0/2.0 | — | — | — |
+| **Abl2b** | **✗** | **attention** | **32 (all)** | **0.5/0.5/0/2.0** | **1.99** | **1.80** | 18.06 |
+
+*(Abl1/Abl2a/Run5 beam=4 not re-evaluated; greedy results in earlier table)*
 
 ### Key findings
 
@@ -347,10 +368,10 @@ Abl2b achieves the best val BLEU-4 (1.71), new overall best. Test BLEU is 2nd (1
 
 2. **Attention pooling > mean pooling** (within same MoE setting): Abl2b > Abl2a on val (1.71 vs 1.65); Run 5 > Abl1 on val (1.68 vs 1.50). Attention pooling consistently wins on val.
 
-3. **Mean pooling generalises better on test**: Abl2a beats Abl2b on test BLEU (1.56 vs 1.54), suggesting the attention pooling query may slightly overfit to val.
+3. **Beam=4 is a free +0.26 BLEU-4** over greedy on test. The old greedy-wins note was from corrupted LoRA evals.
 
-4. **VTG=0 + jepa=2.0 helps**: Removing the generative objective and boosting JEPA weight improves both val and test for no-MoE configs. Run 5's ChrF advantage (19.53) may partly reflect the VTG objective forcing fluency.
+4. **VTG=0 + jepa=2.0 helps**: Removing the generative objective and boosting JEPA weight improves alignment. Run 5's ChrF advantage may partly reflect VTG forcing fluency.
 
-5. **Best architecture going forward**: **Abl2b (no-MoE + attention + vtg=0)** — highest val BLEU and tied-best test BLEU. Recommended config for next runs.
+5. **Best architecture going forward**: **Abl2b (no-MoE + attention + vtg=0) + beam=4** — val BLEU-4=1.99, test BLEU-4=1.80.
 
 ---

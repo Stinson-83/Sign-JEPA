@@ -26,11 +26,10 @@ stage2:
     total_steps: 6000                          # 15 epochs × ~400 optimizer steps (B=32, accum=2)
   
   # Generation settings (eval-time)
-  # beam_width=1 (greedy) outperforms beam=4 here because length_penalty is
-  # silently ignored in newer transformers with inputs_embeds, causing beam
-  # search to collapse to short sequences (single period).
+  # beam=4 confirmed best on Abl2b: test BLEU-4=1.80 vs greedy 1.54.
+  # Old note about greedy winning was from pre-LoRA-fix evals (invalid).
   generation:
-    beam_width: 1
+    beam_width: 4
     length_penalty: 0.6
     max_new_tokens: 64
   

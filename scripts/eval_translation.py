@@ -48,6 +48,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--beam_width", type=int, default=None,
+                   help="Override beam width from config (e.g. 4)")
     return p.parse_args()
 
 
@@ -86,6 +88,9 @@ def main():
     print(f"Evaluating on '{args.split}' split ({len(ds)} samples)…")
 
     # ── Decoding ─────────────────────────────────────────────────────────
+    if args.beam_width is not None:
+        cfg.stage2.generation.beam_width = args.beam_width
+
     all_hypotheses: list[str] = []
     all_references: list[str] = []
     all_ids: list[str] = []
