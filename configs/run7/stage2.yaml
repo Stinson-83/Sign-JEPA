@@ -1,0 +1,37 @@
+# configs/run7/stage2.yaml
+# Run 7: DoRA Stage 2 on Abl2b Stage 1 checkpoint
+stage2:
+  stage1_checkpoint: "checkpoints/abl2b_no_moe_attn/stage1/best.pt"
+
+  qformer_trainable: true
+  qformer_lr: 1.0e-5
+  projection_lr: 1.0e-5
+  lora_lr: 1.0e-4
+
+  jepa_aux_weight: 0.0
+
+  optimizer:
+    name: "AdamW"
+    weight_decay: 0.01
+    betas: [0.9, 0.999]
+
+  schedule:
+    name: "cosine_with_warmup"
+    warmup_steps: 200
+    total_steps: 6000
+
+  generation:
+    beam_width: 4
+    length_penalty: 0.6
+    max_new_tokens: 64
+
+  epochs: 15
+  grad_accum_steps: 2
+  grad_clip_norm: 1.0
+  mixed_precision: "bf16"
+
+  log_every: 50
+  eval_every: 500
+  save_dir: "checkpoints/run7_dora_qkv/stage2"
+  wandb_project: "sign-translation"
+  wandb_run_name: "run7_dora_qkv_s2"

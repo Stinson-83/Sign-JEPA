@@ -383,6 +383,41 @@ Reuses Abl2b Stage 1 checkpoint. Stage 2 only change: rank 16→32, alpha 32→6
 
 ---
 
+## Run 7 — DoRA (r=16, targets=q/k/v, alpha=32)
+
+DoRA (Weight-Decomposed Low-Rank Adaptation) implemented natively without PEFT upgrade.
+PEFT ≥0.8 requires PyTorch ≥2.4 (we have 2.3); DoRALinear class added to pipeline.py.
+Custom `_apply_dora` checks `isinstance(module, nn.Linear)` so "k" is safe (avoids
+PEFT's `endswith("k")` matching `encoder.block` ModuleLists). 108 layers replaced
+(q, k, v across all encoder+decoder blocks). Reuses Abl2b Stage 1 checkpoint.
+
+**Dtype note:** Run 7a had W_eff computed in float32 but W_dora not explicitly cast to
+x.dtype — under autocast PyTorch handled this correctly anyway. Run 7b fixed forward()
+to explicitly cast: `F.linear(x, W_dora.to(x.dtype), bias)`. Both runs converged to
+identical loss, confirming autocast was correct all along.
+
+| Metric | Abl2b (LoRA r=16, q,v, beam=4) | Run 7 (DoRA r=16, q,k,v, beam=4) |
+|--------|---------------------------------|----------------------------------|
+| val loss_lm | **3.085** | 3.118 |
+| val BLEU-4 | **1.99** | 1.32 |
+| test BLEU-4 | **1.80** | — |
+| test ChrF | **18.06** | — |
+
+**Negative result.** DoRA with q/k/v hurts significantly vs standard LoRA with q/v.
+Two likely causes:
+1. **"k" destabilises attention** — adapting key projections changes how queries match
+   keys across all heads; on a small dataset this is too disruptive.
+2. **DoRA's magnitude-direction normalisation** adds optimisation complexity that the
+   6000-step schedule cannot handle — magnitude and direction compete rather than
+   cooperate with limited data.
+
+The BLEU gap (1.99 → 1.32) is far larger than the loss gap (3.085 → 3.118), suggesting
+degenerate generation patterns rather than just slightly worse alignment.
+
+**Standard LoRA (q, v, r=16) + beam=4 remains the best Stage 2 config.**
+
+---
+
 ### Key findings
 
 1. **Removing MoE helps**: Both no-MoE configs (Abl2a, Abl2b) outperform their MoE counterparts on val BLEU. The hard-positional expert routing may be too rigid for the query structure.

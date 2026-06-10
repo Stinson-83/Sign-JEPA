@@ -10,6 +10,8 @@ Input contract (from collate_fn):
     batch = {"s_v": [B, N_max, 1408], "mask": [B, N_max] bool, "text": list[str]}
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -285,6 +287,40 @@ from src.models.projection import ProjectionLayer   # noqa: E402 — after Stage
 from src.data.tokenizer import LMTokenizer           # noqa: E402
 
 
+class DoRALinear(nn.Module):
+    """Weight-Decomposed Low-Rank Adaptation (DoRA, Liu et al. 2024).
+
+    Replaces a single nn.Linear. Effective weight at forward time:
+        W_dora = magnitude * (W0 + scaling * B @ A) / ||W0 + scaling * B @ A||_row
+    where magnitude (shape [out, 1]) is a learnable per-row scale initialised
+    to the row norms of W0, and B @ A is the standard rank-r LoRA update.
+
+    Unlike PEFT's implementation, this works with PEFT 0.4.0 / torch 2.3 and
+    safely handles target patterns that PEFT's endswith() matching would misfire
+    on (e.g. "k" hitting "encoder.block").
+    """
+
+    def __init__(self, linear: nn.Linear, rank: int, alpha: int, dropout: float = 0.1):
+        super().__init__()
+        out_f, in_f = linear.weight.shape
+        self.register_buffer("base_weight", linear.weight.detach().clone())
+        self.bias = linear.bias  # None for T5; kept as-is (frozen if present)
+        self.magnitude = nn.Parameter(
+            linear.weight.data.float().norm(p=2, dim=1, keepdim=True)
+        )
+        self.lora_A = nn.Parameter(torch.empty(rank, in_f))
+        self.lora_B = nn.Parameter(torch.zeros(out_f, rank))
+        self.scaling = alpha / rank
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Compute W_eff in float32 for numerical stability, then cast to x.dtype
+        W_eff = self.base_weight.float() + self.scaling * (self.lora_B.float() @ self.lora_A.float())
+        row_norm = W_eff.norm(p=2, dim=1, keepdim=True).clamp(min=1e-8)
+        W_dora = self.magnitude * (W_eff / row_norm)
+        return F.linear(x, W_dora.to(x.dtype), self.bias)
+
+
 class SignLanguageStage2Pipeline(nn.Module):
     """
     Stage-2 pipeline: Q-Former → Projection → frozen/LoRA mT5 → English text.
@@ -303,6 +339,7 @@ class SignLanguageStage2Pipeline(nn.Module):
 
         lm_name = getattr(cfg.model, "lm_model_name", "google/flan-t5-base")
         use_lora = getattr(cfg.model, "lm_use_lora", False)
+        use_dora = getattr(cfg.model, "lm_use_dora", False)
         lora_rank = getattr(cfg.model, "lm_lora_rank", 16)
         lora_targets = getattr(cfg.model, "lm_lora_targets", ["q", "v"])
         lora_alpha = getattr(cfg.model, "lm_lora_alpha", 32)
@@ -317,8 +354,11 @@ class SignLanguageStage2Pipeline(nn.Module):
         # Language model — AutoModelForSeq2SeqLM handles both T5 and mT5
         from transformers import AutoModelForSeq2SeqLM
         self.lm = AutoModelForSeq2SeqLM.from_pretrained(lm_name)
-        self._lora_enabled = use_lora
-        if use_lora:
+        self._lora_enabled = use_lora and not use_dora
+        self._dora_enabled = use_dora
+        if use_dora:
+            self.lm = self._apply_dora(self.lm, lora_rank, lora_targets, lora_alpha)
+        elif use_lora:
             self.lm = self._apply_lora(self.lm, lora_rank, lora_targets, lora_alpha)
         else:
             for p in self.lm.parameters():
@@ -358,6 +398,36 @@ class SignLanguageStage2Pipeline(nn.Module):
             bias="none",
         )
         return get_peft_model(lm, lora_cfg)
+
+    @staticmethod
+    def _apply_dora(lm, rank: int, targets: list[str], alpha: int) -> nn.Module:
+        """Replace matching Linear layers with DoRALinear; freeze everything else."""
+        replaced = 0
+        for name, module in list(lm.named_modules()):
+            if not isinstance(module, nn.Linear):
+                continue
+            if not any(name.endswith(t) for t in targets):
+                continue
+            # Navigate to parent and swap the layer
+            parts = name.rsplit(".", 1)
+            if len(parts) == 1:
+                parent, attr = lm, parts[0]
+            else:
+                parent = lm
+                for part in parts[0].split("."):
+                    parent = getattr(parent, part)
+                attr = parts[1]
+            setattr(parent, attr, DoRALinear(module, rank, alpha))
+            replaced += 1
+        # Freeze all parameters that are not DoRA adapters
+        for pname, param in lm.named_parameters():
+            is_adapter = any(k in pname for k in ("lora_A", "lora_B", "magnitude"))
+            param.requires_grad = is_adapter
+        trainable = sum(p.numel() for p in lm.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in lm.parameters())
+        print(f"DoRA: replaced {replaced} Linear layers | "
+              f"trainable {trainable:,} / {total:,} LM params")
+        return lm
 
     def forward(self, batch: dict) -> tuple[torch.Tensor, dict]:
         """
@@ -433,8 +503,11 @@ class SignLanguageStage2Pipeline(nn.Module):
             "projection": self.projection.state_dict(),
         }
         if self._lora_enabled:
-            # Save only LoRA adapter parameters (the trainable subset of the LM)
             ckpt["lm_lora"] = {k: v for k, v in self.lm.state_dict().items() if "lora_" in k}
+        if self._dora_enabled:
+            dora_keys = ("lora_A", "lora_B", "magnitude")
+            ckpt["lm_dora"] = {k: v for k, v in self.lm.state_dict().items()
+                               if any(s in k for s in dora_keys)}
         if self.predictor is not None:
             ckpt["predictor"] = self.predictor.state_dict()
         if optimizer is not None:
@@ -447,8 +520,9 @@ class SignLanguageStage2Pipeline(nn.Module):
         self.qformer.load_state_dict(ckpt["qformer"])
         self.projection.load_state_dict(ckpt["projection"])
         if "lm_lora" in ckpt and self._lora_enabled:
-            # strict=False: base LM weights stay frozen; only LoRA deltas are overwritten
             self.lm.load_state_dict(ckpt["lm_lora"], strict=False)
+        if "lm_dora" in ckpt and self._dora_enabled:
+            self.lm.load_state_dict(ckpt["lm_dora"], strict=False)
         if self.predictor is not None and "predictor" in ckpt:
             self.predictor.load_state_dict(ckpt["predictor"])
         return ckpt.get("epoch", 0)

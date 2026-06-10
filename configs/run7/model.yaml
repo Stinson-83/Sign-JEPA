@@ -1,0 +1,37 @@
+# configs/run7/model.yaml
+# Run 7: Abl2b architecture + DoRA (r=16, targets=q/k/v, alpha=32)
+# DoRA is implemented natively — no PEFT upgrade needed.
+# "k" is safe here because _apply_dora checks isinstance(module, nn.Linear).
+model:
+  query_dim: 768
+  num_t_queries: 28
+  num_sm_queries: 4
+  vjepa_dim: 1408
+
+  qformer_num_layers: 6
+  qformer_num_heads: 8
+  qformer_intermediate_size: 1536
+  qformer_encoder_hidden_size: 1408
+  qformer_cross_attn_freq: 2
+  qformer_use_moe: false
+
+  predictor_hidden_dim: 1536
+  predictor_layers: 2
+  predictor_pool_source: "all"
+  predictor_pool_type: "attention"
+
+  vtc_pool_queries: "all"
+
+  text_encoder_name: "google/flan-t5-base"
+  text_embed_dim: 768
+
+  projection:
+    input_dim: 768
+    output_dim: 768
+
+  lm_model_name: "google/flan-t5-base"
+  lm_use_lora: false
+  lm_use_dora: true
+  lm_lora_rank: 16
+  lm_lora_alpha: 32
+  lm_lora_targets: ["q", "k", "v"]
