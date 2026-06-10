@@ -3,12 +3,15 @@
 Collate function for batching variable-length sign-video embeddings.
 
 Each dataset item is a dict:
-    {"s_v": [N_i, 1408], "text": str, "sample_id": str}
+    {"s_v": [N_i, D] or [N_i, P, D], "text": str, "sample_id": str}
 
-This pads every s_v in the batch to the batch's maximum length, builds a
-boolean attention mask (True = real clip, False = padding), and keeps text /
-sample_id as plain Python lists — they're consumed later by the text encoder
-and the tokenizer, so they stay as strings here.
+When spatial_pool_type == "mean" (default), s_v is 2D [N_i, 1408] (patches
+already pooled at load time). When spatial_pool_type == "attention", s_v is
+3D [N_i, P, 1408] and the patch dim is kept for the learnable SpatialAttentionPooler
+inside the Q-Former. pad_sequence handles both shapes since it pads along dim=0
+(the temporal dim N_i) regardless of trailing dimensions.
+
+Mask is always [B, N_max] — temporal only; patch positions are always valid.
 """
 
 import torch

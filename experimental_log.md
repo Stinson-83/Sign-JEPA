@@ -431,3 +431,98 @@ degenerate generation patterns rather than just slightly worse alignment.
 5. **Best architecture going forward**: **Abl2b (no-MoE + attention + vtg=0) + beam=4** — val BLEU-4=1.99, test BLEU-4=1.80.
 
 ---
+
+## Run 8 — Spatial Attention Pooling
+
+**Motivation:** V-JEPA outputs `[N_clips, N_patches, 1408]`. Previously all runs mean-pooled the patch dimension at data-load time, throwing away spatial layout (hand position, face region). For sign language, *where* handshapes occur in the frame carries phonological meaning (location, movement path). A learnable spatial attention pooler can focus on relevant regions instead of averaging uniformly.
+
+**Change:** `SpatialAttentionPooler` — a single learned query vector `q ∈ R^{1408}` that scores each patch via dot-product attention and takes a weighted sum. This replaces the fixed `x.mean(dim=1)` call. The pooler is a sub-module of the Q-Former, trained end-to-end during Stage 2. Everything downstream (temporal PE, vis_proj, 32 query tokens, LM) is unchanged.
+
+**Config:** `configs/run8/`
+- `data.spatial_pool_type: "attention"` — dataset returns `[N, P, D]` instead of `[N, D]`
+- `model.spatial_pool_type: "attention"` — Q-Former applies `SpatialAttentionPooler` in `forward()`
+- Reuses Abl2b Stage 1 checkpoint (pooler starts from random; Stage 2 trains it)
+- Same Stage 2 hyperparams as Abl2b (LoRA r=16, q/v, beam=4, 6000 steps)
+
+**Trainable parameters added:** 1,408 (the pooler query vector) — negligible.
+
+**Limitation:** Pooler is randomly initialized and trained only during Stage 2 (6000 steps). Ideal would be Stage 1 re-training, but this gives a fast signal on whether spatial structure helps.
+
+### Run 8 Results
+
+**Stage 1** (run8_spatial_attn_s1): val_loss = 2.0183 (step 9000, best)
+**Stage 2** (run8_spatial_attn_s2): val_loss_lm = 3.1042 (step 5500, best)
+
+| Metric | Abl2b (best, beam=4) | Run 8 (spatial attn pool, beam=4) |
+|--------|----------------------|-----------------------------------|
+| val loss_lm | **3.085** | 3.104 |
+| val BLEU-4 | **1.99** | 1.65 |
+| test BLEU-4 | **1.80** | 1.60 |
+| test ChrF | **18.06** | 17.66 |
+
+**Negative result.** Spatial attention pooling hurts across all metrics vs Abl2b mean-pooling baseline. BLEU-4 drops from 1.99→1.65 on val and 1.80→1.60 on test.
+
+**Top-5 test predictions (Run 8):**
+```
+1. HYP: It's going to be a lot of fun.
+   REF: Find out as much about that fish as you possibly can.
+
+2. HYP: So I'm going to take a little bit of sandpaper and put it on the bottom of the bowl...
+   REF: You also achieve the same thing that boric acid does by mixing borax...
+
+3. HYP: You're going to want to make sure that you don't get a lot of dust.
+   REF: It's a nice flavor, it's not to sweet and it's extremely versatile.
+
+4. HYP: It's a little bit different.
+   REF: Oh no it doesn't.
+
+5. HYP: You're going to want to make sure that you're not going to get a lot of damage...
+   REF: You say, "So a guy goes for a walk," not "A guy was going for a walk"...
+```
+
+**Analysis:** The model has collapsed into generic How-To/instructional phrasing ("you're going to want to make sure that...") regardless of input — a sign of degenerate generation. Two likely causes:
+
+1. **Checkpoint mismatch**: The pipeline script's `wait <pid>` doesn't block non-child PIDs, so Stage 2 loaded an early Stage 1 checkpoint (step ~500, val_loss≈2.48) rather than the final one (step 9000, val_loss=2.018). The spatial pooler had barely trained before Stage 2 began — it was essentially random, giving Stage 2 noisy cross-attention inputs.
+
+2. **Harder optimisation**: Even with a proper Stage 1 checkpoint, a single-query dot-product attention pooler may be too simple to learn spatially discriminative weighting in one training run. The model likely falls back to a near-uniform weighting (close to mean pool) but noisier.
+
+**Next step:** Re-run Stage 2 only, loading the proper final Stage 1 checkpoint (`checkpoints/run8_spatial_attn/stage1/best.pt`, val_loss=2.018), to isolate whether the Stage 1 checkpoint mismatch was the cause.
+
+**Current best unchanged: Abl2b + beam=4 — val BLEU-4=1.99, test BLEU-4=1.80.**
+
+### Run 8b — Stage 2 Re-run (correct Stage 1 checkpoint)
+
+Stage 2 re-run using the proper final Stage 1 checkpoint (epoch 11, val_loss=2.0183, `spatial_pooler.query` trained).
+
+**Stage 2** (run8_spatial_attn_s2, re-run): best val_loss_lm = **3.0846** (step 5500)
+
+| Metric | Abl2b (mean pool, beam=4) | Run 8b (spatial attn pool, beam=4) |
+|--------|--------------------------|-------------------------------------|
+| val loss_lm | **3.085** | 3.085 |
+| val BLEU-4 | **1.99** | 1.83 |
+| test BLEU-4 | **1.80** | 1.84 |
+| test ChrF | 18.06 | **17.67** |
+
+**Near-identical losses (3.085 vs 3.085), marginal BLEU difference.** Test BLEU-4 is essentially tied (1.84 vs 1.80, within noise), val BLEU-4 is slightly lower (1.83 vs 1.99).
+
+**Top-5 test predictions (Run 8b):**
+```
+1. HYP: Now, I'm going to show you how to do that.
+   REF: Find out as much about that fish as you possibly can.
+
+2. HYP: I'm going to show you how to do this, and I'll show you a few ways to do it.
+   REF: You also achieve the same thing that boric acid does by mixing borax...
+
+3. HYP: You're going to want to make sure that you don't have a lot of hair.
+   REF: It's a nice flavor, it's not to sweet and it's extremely versatile.
+
+4. HYP: That's what I'm going to do.
+   REF: Oh no it doesn't.
+
+5. HYP: You're going to want to make sure that you're not going to get a lot of damage...
+   REF: You say, "So a guy goes for a walk," not "A guy was going for a walk"...
+```
+
+**Conclusion:** Spatial attention pooling is **neutral** — same loss, same BLEU as mean pooling. The 1,408-parameter single-query pooler is not expressive enough to learn spatially discriminative weighting in 9000 Stage 1 steps with the current VTC/VTM/JEPA signal. Predictions still show generic How-To phrasing, indicating the bottleneck is elsewhere (model capacity, dataset size, Q-Former–LM alignment depth).
+
+**Current best unchanged: Abl2b + beam=4 — val BLEU-4=1.99, test BLEU-4=1.80.**

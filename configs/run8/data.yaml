@@ -1,0 +1,22 @@
+# configs/run8/data.yaml
+# Run 8: spatial_pool_type = "attention" — dataset returns [N, P, D] instead of [N, D]
+data:
+  root: "data"
+  embeddings_dir: "embeddings"
+  train_csv: "train.csv"
+  val_csv: "val.csv"
+  test_csv: "test.csv"
+
+  id_column: "SENTENCE_ID"
+  text_column: "SENTENCE"
+
+  embedding_dim: 1408
+  max_seq_len: 80
+
+  spatial_pool_type: "attention"        # ← keep [N, P, D]; Q-Former pools with learned attention
+
+  text_embed_cache: "data/text_embeddings.pt"
+
+  batch_size: 32
+  num_workers: 4
+  pin_memory: true

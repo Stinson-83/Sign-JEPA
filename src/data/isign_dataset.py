@@ -31,6 +31,7 @@ class SignTranslationDataset(Dataset):
         max_seq_len: int | None = None,
         embedding_ext: str = ".pt",
         text_embed_path: str | None = None,  # precomputed text embeddings cache
+        spatial_pool_type: str = "mean",      # "mean" → pool patches at load time; "attention" → keep [N,P,D]
     ):
         self.root = Path(root)
         # If embeddings_dir is an absolute path, pathlib will ignore self.root
@@ -39,6 +40,7 @@ class SignTranslationDataset(Dataset):
         self.text_column = text_column
         self.max_seq_len = max_seq_len
         self.embedding_ext = embedding_ext
+        self.spatial_pool_type = spatial_pool_type
 
         # Optional precomputed text embeddings {sample_id: tensor [D]}
         self._text_embed_cache: dict | None = None
@@ -94,11 +96,13 @@ class SignTranslationDataset(Dataset):
         x = x.float()
         if x.dim() == 1:                  # a single clip vector → [1, D]
             x = x.unsqueeze(0)
-        if x.dim() == 3:                  # [N_clips, N_patches, D] → pool spatial dim
-            x = x.mean(dim=1)             # → [N_clips, D]
-        if x.dim() != 2:
+        if x.dim() == 3:                  # [N_clips, N_patches, D]
+            if self.spatial_pool_type != "attention":
+                x = x.mean(dim=1)         # → [N_clips, D]  (mean pool at load time)
+            # else: keep [N_clips, N_patches, D] — learnable pooler in Q-Former handles it
+        if x.dim() not in (2, 3):
             raise ValueError(
-                f"Expected embedding of shape [N, D] or [N, P, D], got {tuple(x.shape)} for {path}"
+                f"Expected embedding shape [N, D] or [N, P, D], got {tuple(x.shape)} for {path}"
             )
         return x
 
@@ -111,9 +115,9 @@ class SignTranslationDataset(Dataset):
         if not path.exists():
             raise FileNotFoundError(f"Embedding not found: {path}")
 
-        s_v = self._load_embedding(path)            # [N, 1408]
+        s_v = self._load_embedding(path)            # [N, 1408] or [N, P, 1408]
         if self.max_seq_len is not None and s_v.size(0) > self.max_seq_len:
-            s_v = s_v[: self.max_seq_len]           # truncate very long videos
+            s_v = s_v[: self.max_seq_len]           # truncate very long videos (temporal dim only)
 
         item = {
             "s_v": s_v,                              # [N, 1408] float32
@@ -141,6 +145,7 @@ class SignTranslationDataset(Dataset):
             csv_path=csv_path,
             max_seq_len=getattr(cfg.data, "max_seq_len", None),
             text_embed_path=getattr(cfg.data, "text_embed_cache", None),
+            spatial_pool_type=getattr(cfg.data, "spatial_pool_type", "mean"),
         )
 
 

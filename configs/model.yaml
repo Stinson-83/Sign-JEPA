@@ -4,7 +4,9 @@ model:
   query_dim: 768                               # Q-Former hidden dim
   num_t_queries: 28                            # temporal query tokens
   num_sm_queries: 4                            # summary query tokens (total = 32)
-  vjepa_dim: 1408                              # V-JEPA2.1 ViT-Giant output dim (after spatial pooling)
+  vjepa_dim: 1408                              # V-JEPA2.1 ViT-Giant output dim
+  spatial_pool_type: "mean"                    # "mean": pool patches at data-load time (no params)
+                                               # "attention": keep patches → learnable SpatialAttentionPooler in Q-Former
 
   # Q-Former transformer architecture (all from scratch, no HF download)
   # Reduced for 30K dataset (T3): 6 layers / 8 heads / 1536 intermediate → 103M params

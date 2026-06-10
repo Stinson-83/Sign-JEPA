@@ -3,6 +3,29 @@ import torch.nn as nn
 from transformers import Blip2QFormerConfig, Blip2QFormerModel
 from transformers.models.blip_2.modeling_blip_2 import Blip2QFormerIntermediate, Blip2QFormerOutput
 
+
+class SpatialAttentionPooler(nn.Module):
+    """Learnable single-query attention pooling over V-JEPA patch tokens.
+
+    Replaces spatial mean-pooling so the model can focus on sign-relevant
+    regions (hands, face) rather than averaging all patches uniformly.
+
+    Input:  [..., N_patches, D]
+    Output: [..., D]  (same trailing dim, patch dim collapsed)
+    """
+
+    def __init__(self, embed_dim: int):
+        super().__init__()
+        self.query = nn.Parameter(torch.empty(embed_dim))
+        nn.init.normal_(self.query, std=0.02)
+        self.scale = embed_dim ** -0.5
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # scores: [..., P] via dot-product with learned query
+        scores = torch.einsum("...pd,d->...p", x, self.query) * self.scale
+        weights = scores.softmax(dim=-1)          # [..., P]
+        return torch.einsum("...p,...pd->...d", weights, x)  # [..., D]
+
 class QueryMoEIntermediate(nn.Module):
     """
     Replaces the standard FFN intermediate layer with 2 parallel Video Experts.
@@ -94,6 +117,11 @@ class SignLanguageVideoQFormer(nn.Module):
         else:
             self.vis_proj = nn.Identity()
 
+        # Spatial pooling: "mean" (done at data load time) or "attention" (learnable, applied here)
+        self.spatial_pool_type = getattr(cfg.model, "spatial_pool_type", "mean")
+        if self.spatial_pool_type == "attention":
+            self.spatial_pooler = SpatialAttentionPooler(self.vjepa_dim)
+
         # Temporal positional embeddings live in vjepa_dim space (added before vis_proj)
         self.temporal_pos_embed = nn.Parameter(torch.zeros(1, self.max_video_len, self.vjepa_dim))
         self.temporal_pos_embed.data.normal_(mean=0.0, std=0.02)
@@ -121,17 +149,24 @@ class SignLanguageVideoQFormer(nn.Module):
     ) -> dict:
         """
         Args:
-            s_v:  [B, N_max, D] — temporal clip embeddings (D = vjepa_dim)
-            mask: [B, N_max] bool — True = real clip, False = padding
+            s_v:  [B, N, D] or [B, N, P, D] — clip embeddings from V-JEPA.
+                  4D form is used when spatial_pool_type == "attention"; the
+                  patch dim P is collapsed here by the learnable SpatialAttentionPooler.
+            mask: [B, N] bool — True = real clip, False = padding
         Returns:
             {"query_output": [B, Q, 768]}
         """
-        assert s_v.dim() == 3, f"Expected s_v 3D [B, N, 1408], got {s_v.dim()}D"
+        assert s_v.dim() in (3, 4), f"Expected s_v 3D [B,N,D] or 4D [B,N,P,D], got {s_v.dim()}D"
         assert mask.dim() == 2, f"Expected mask 2D [B, N], got {mask.dim()}D"
+
+        # 0. Spatial pooling (attention mode): [B, N, P, D] → [B, N, D]
+        if s_v.dim() == 4:
+            s_v = self.spatial_pooler(s_v)
+
         assert not torch.isnan(s_v).any(), "NaN values detected in visual embeddings"
 
         B, N, _ = s_v.shape
-        
+
         # 1. Add Temporal Positional Embeddings
         # Ensure we don't exceed max_video_len defined during initialization
         seq_len = min(N, self.max_video_len)
